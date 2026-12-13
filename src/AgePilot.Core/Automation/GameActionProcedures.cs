@@ -16,6 +16,11 @@ public enum ProcedureStepKind
     WorldClick,
     /// <summary>等待遊戲完成 UI 轉場，例如選取後面板重繪。</summary>
     Delay,
+    /// <summary>
+    /// 於小地圖正規化座標執行右鍵點擊（派遣採集）。T1.4 已實作送出端，
+    /// 產生此步驟的採集程序由 M3（<see cref="GameActionRegistry"/>）補上。
+    /// </summary>
+    MinimapRightClick,
 }
 
 public sealed record ProcedureStep(

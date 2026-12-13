@@ -36,6 +36,16 @@
 | [guides/running-phase0.md](guides/running-phase0.md) | 建置、參考圖 OCR、即時單幀掃描與已知限制 | 執行或驗證目前程式時 |
 | [brand/branding.md](brand/branding.md) | 老鷹徽章、色彩、使用規則與資產重建方式 | 修改 UI、封裝、網站或發佈素材時 |
 
+## 經濟助手改造（`llm` 分支，Stage 1–4）
+
+| 文件 | 用途 | 何時讀取 |
+|---|---|---|
+| [proposal.md](proposal.md) | Stage 1 需求範圍、已定案預設參數與 Out of Scope 紅線 | 確認功能邊界或預設值時 |
+| [high-level-design.md](high-level-design.md) | Stage 2 架構分層、模組職責、狀態機與資料流 | 修改模組邊界或跨模組流程時 |
+| [detailed-design.md](detailed-design.md) | Stage 3 類別簽章、資料模型、Win32 常數、演算法常數與錯誤處理（實作契約） | 實作任一 M1–M7 模組前必讀 |
+| [tasks/progress.md](tasks/progress.md) | Stage 4 全局任務進度、依賴與驗收門檻 | 每次開工與交接時 |
+| [AGENT_HANDOFF_PROMPT.md](AGENT_HANDOFF_PROMPT.md) | 交接給 Coding Agent 的執行規則與禁止事項 | 交接或跨工具接續時 |
+
 ## 參考資料
 
 | 文件 | 用途 |

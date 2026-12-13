@@ -8,16 +8,27 @@ namespace AgePilot.App;
 
 internal sealed class WindowsInputSender : IMouseProbeBackend
 {
-    private const uint MouseLeftDown = 0x0002;
-    private const uint MouseLeftUp = 0x0004;
-    private const uint MouseRightDown = 0x0008;
-    private const uint MouseRightUp = 0x0010;
+    private const uint MouseEventLeftDown = 0x0002;  // MOUSEEVENTF_LEFTDOWN
+    private const uint MouseEventLeftUp = 0x0004;    // MOUSEEVENTF_LEFTUP
+    private const uint MouseEventRightDown = 0x0008; // MOUSEEVENTF_RIGHTDOWN
+    private const uint MouseEventRightUp = 0x0010;   // MOUSEEVENTF_RIGHTUP
     private const uint KeyEventExtended = 0x0001;
     private const uint KeyEventKeyUp = 0x0002;
     private const uint KeyEventScanCode = 0x0008;
+    private const int ClickSettleMs = 30;
+    private const int DragSettleMs = 60;
     private readonly WindowsGameWindowLocator _locator = new();
 
     public nint CurrentGameWindowHandle => _locator.Find()?.Handle ?? nint.Zero;
+
+    /// <summary>
+    /// 點擊前的目標預覽回呼（Claude-in-Chrome 風格 120ms 縮放圈）。
+    /// 由 <c>ControlFrameWindow</c> 提供並支援 <see cref="CancellationToken"/> 立即中止。
+    /// </summary>
+    public Func<int, int, CancellationToken, ValueTask>? BeforeMouseClickAsync { get; set; }
+
+    /// <summary>每次程式移動游標後回報實際座標，讓仲裁器同步死區基準點。</summary>
+    public Action<int, int>? OnSyntheticCursorMoved { get; set; }
 
     public bool TryGetCursor(out MousePoint point, out string status)
     {
@@ -49,6 +60,7 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
     public bool TrySetCursor(MousePoint point, out string status)
     {
         if (!SetCursorPos(point.X, point.Y)) { status = $"無法移動游標，Win32={Marshal.GetLastWin32Error()}"; return false; }
+        OnSyntheticCursorMoved?.Invoke(point.X, point.Y);
         status = $"游標已移至 {point.X},{point.Y}"; return true;
     }
 
@@ -61,14 +73,15 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
         {
             if (!MouseCoordinateMapper.TryResolve(action with { X = action.EndX, Y = action.EndY }, minimap, commandGrid,
                     gridRows, gridColumns, out var endX, out var endY, out status)) return false;
-            return TryDrag(startX, startY, endX, endY, out status);
+            return TryDrag(startX, startY, endX, endY, CancellationToken.None, out status);
         }
-        return TryClick(startX, startY, action.Tool == VisualToolKind.RightClick, out status);
+        return TryClick(startX, startY, action.Tool == VisualToolKind.RightClick, CancellationToken.None, out status);
     }
 
     /// <summary>
     /// 依序執行具名動作的程序步驟（ADR 0015）。任一步失敗即中止並回報，不繼續送出後續步驟——
     /// 半套序列（例如選了城鎮中心卻沒點到按鈕）會讓遊戲停在未預期狀態。
+    /// 每個步驟前都檢查取消，讓使用者的實體輸入可以在數十毫秒內真正中止輸入。
     /// </summary>
     public bool TryExecuteProcedure(GameActionProcedure procedure, NormalizedRect minimap, NormalizedRect commandGrid,
         int gridRows, int gridColumns, out string status, CancellationToken cancellationToken = default,
@@ -84,7 +97,7 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
                 case ProcedureStepKind.GameKey:
                     if (step.Keys is null || step.Keys.Count == 0)
                     { status = "程序步驟缺少按鍵"; return false; }
-                    if (!TrySendKeys(step.Keys, out status)) return false;
+                    if (!TrySendKeys(step.Keys, cancellationToken, out status)) return false;
                     performed.Add(status);
                     reportStep?.Invoke("completed", new { kind = step.Kind.ToString(), status });
                     break;
@@ -94,19 +107,28 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
                         procedure.Description, Row: step.Row, Column: step.Column);
                     if (!MouseCoordinateMapper.TryResolve(click, minimap, commandGrid, gridRows, gridColumns,
                             out var x, out var y, out status)) return false;
-                    if (!TryClick(x, y, rightClick: false, out status)) return false;
+                    if (!TryClick(x, y, rightClick: false, cancellationToken, out status)) return false;
                     performed.Add(status);
                     reportStep?.Invoke("completed", new { kind = step.Kind.ToString(), status });
                     break;
 
                 case ProcedureStepKind.WorldClick:
-                    if (!TryClick(step.X, step.Y, rightClick: false, out status)) return false;
+                    if (!TryClick(step.X, step.Y, rightClick: false, cancellationToken, out status)) return false;
+                    performed.Add(status);
+                    reportStep?.Invoke("completed", new { kind = step.Kind.ToString(), status });
+                    break;
+
+                case ProcedureStepKind.MinimapRightClick:
+                    // step.X / step.Y 是「小地圖內」的正規化座標，需換算成整個遊戲視窗的正規化座標。
+                    var minimapX = minimap.X + Math.Clamp(step.X, 0, 1) * minimap.Width;
+                    var minimapY = minimap.Y + Math.Clamp(step.Y, 0, 1) * minimap.Height;
+                    if (!TryClick(minimapX, minimapY, rightClick: true, cancellationToken, out status)) return false;
                     performed.Add(status);
                     reportStep?.Invoke("completed", new { kind = step.Kind.ToString(), status });
                     break;
 
                 case ProcedureStepKind.Delay:
-                    if (cancellationToken.WaitHandle.WaitOne(Math.Clamp(step.DelayMs, 0, 2000)))
+                    if (!WaitInterruptible(Math.Clamp(step.DelayMs, 0, 2000), cancellationToken))
                     { status = "程序已由使用者停止"; return false; }
                     reportStep?.Invoke("completed", new { kind = step.Kind.ToString(), step.DelayMs });
                     break;
@@ -122,18 +144,22 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
 
     /// <summary>
     /// 送出遊戲按鍵。使用 KEYEVENTF_SCANCODE 而非虛擬鍵碼——許多 DirectInput 遊戲會忽略
-    /// 以虛擬鍵碼送出的 SendInput 事件。送鍵前沿用與滑鼠相同的前景視窗檢查。
+    /// 以虛擬鍵碼送出的 SendInput 事件。送出前只檢查前景，不主動搶焦點（ADR 0004）。
     /// </summary>
-    public bool TrySendKeys(IReadOnlyList<GameKeyChord> chords, out string status)
+    public bool TrySendKeys(IReadOnlyList<GameKeyChord> chords, out string status) =>
+        TrySendKeys(chords, CancellationToken.None, out status);
+
+    private bool TrySendKeys(IReadOnlyList<GameKeyChord> chords, CancellationToken cancellationToken, out string status)
     {
-        if (!TryFocusGame(out _, out status)) return false;
+        if (!TryRequireForegroundGame(out _, out status)) return false;
         foreach (var chord in chords)
         {
+            if (cancellationToken.IsCancellationRequested) { status = "程序已由使用者停止"; return false; }
             if (!TryBuildChordInputs(chord, out var inputs, out status)) return false;
             var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
             if (sent != inputs.Length)
             { status = $"按鍵 {chord} 送出失敗：{sent}/{inputs.Length}，Win32={Marshal.GetLastWin32Error()}"; return false; }
-            Thread.Sleep(30);
+            if (!WaitInterruptible(ClickSettleMs, cancellationToken)) { status = "程序已由使用者停止"; return false; }
         }
         status = $"已送出按鍵 {string.Join(" ", chords)}";
         return true;
@@ -208,50 +234,79 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
     private static bool IsExtendedKey(ushort virtualKey) =>
         virtualKey is 0x2E or 0x26 or 0x28 or 0x25 or 0x27 or 0x24 or 0x23 or 0x21 or 0x22;
 
-    private bool TryClick(double normalizedX, double normalizedY, bool rightClick, out string status)
+    /// <summary>先顯示 120ms 目標預覽圈再點擊；預覽期間被取消就完全不送出按鍵。</summary>
+    private bool TryClick(double normalizedX, double normalizedY, bool rightClick,
+        CancellationToken cancellationToken, out string status)
     {
-        if (!TryMove(normalizedX, normalizedY, out var game, out status)) return false;
-        var flags = rightClick ? new[] { MouseRightDown, MouseRightUp } : new[] { MouseLeftDown, MouseLeftUp };
+        if (!TryRequireForegroundGame(out _, out status)) return false;
+        if (!TryResolveScreenPoint(normalizedX, normalizedY, out var game, out var screenX, out var screenY, out status)) return false;
+        if (!TryShowClickPreview(screenX, screenY, cancellationToken, out status)) return false;
+        if (!TryMoveCursor(game, normalizedX, normalizedY, out status)) return false;
+        if (cancellationToken.IsCancellationRequested) { status = "程序已由使用者停止"; return false; }
+
+        var flags = rightClick ? new[] { MouseEventRightDown, MouseEventRightUp } : new[] { MouseEventLeftDown, MouseEventLeftUp };
         var inputs = flags.Select(flag => MouseInput(flag)).ToArray();
         var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
         if (sent != inputs.Length)
         { status = $"滑鼠點擊失敗：{sent}/{inputs.Length}，Win32={Marshal.GetLastWin32Error()}"; return false; }
-        status = $"已送出滑鼠點擊至 {normalizedX:P1},{normalizedY:P1}（視窗={game.Handle}）";
+        status = $"已送出滑鼠{(rightClick ? "右" : "左")}鍵點擊至 {normalizedX:P1},{normalizedY:P1}（視窗={game.Handle}）";
         return true;
     }
 
-    private bool TryDrag(double startX, double startY, double endX, double endY, out string status)
+    private bool TryDrag(double startX, double startY, double endX, double endY,
+        CancellationToken cancellationToken, out string status)
     {
-        if (!TryMove(startX, startY, out _, out status)) return false;
-        if (SendInput(1, [MouseInput(MouseLeftDown)], Marshal.SizeOf<Input>()) != 1)
+        if (!TryRequireForegroundGame(out _, out status)) return false;
+        if (!TryResolveScreenPoint(startX, startY, out var game, out _, out _, out status)) return false;
+        if (!TryMoveCursor(game, startX, startY, out status)) return false;
+        if (SendInput(1, [MouseInput(MouseEventLeftDown)], Marshal.SizeOf<Input>()) != 1)
         { status = $"拖曳按下失敗，Win32={Marshal.GetLastWin32Error()}"; return false; }
-        Thread.Sleep(60);
-        if (!TryMove(endX, endY, out _, out status))
-        { _ = SendInput(1, [MouseInput(MouseLeftUp)], Marshal.SizeOf<Input>()); return false; }
-        if (SendInput(1, [MouseInput(MouseLeftUp)], Marshal.SizeOf<Input>()) != 1)
+        if (!WaitInterruptible(DragSettleMs, cancellationToken))
+        { _ = SendInput(1, [MouseInput(MouseEventLeftUp)], Marshal.SizeOf<Input>()); status = "程序已由使用者停止"; return false; }
+        if (!TryMoveCursor(game, endX, endY, out status))
+        { _ = SendInput(1, [MouseInput(MouseEventLeftUp)], Marshal.SizeOf<Input>()); return false; }
+        if (SendInput(1, [MouseInput(MouseEventLeftUp)], Marshal.SizeOf<Input>()) != 1)
         { status = $"拖曳放開失敗，Win32={Marshal.GetLastWin32Error()}"; return false; }
         status = $"已送出拖曳 {startX:P1},{startY:P1} → {endX:P1},{endY:P1}";
         return true;
     }
 
-    /// <summary>取得 AOE2 視窗並確保它在前景。滑鼠與鍵盤送出前都必須通過這道檢查。</summary>
-    private bool TryFocusGame(out GameWindow game, out string status)
+    /// <summary>
+    /// 取得 AOE2 視窗並確認它已在前景。刻意不呼叫 SetForegroundWindow：
+    /// 助手不得在使用者切到其他視窗時搶回焦點，只能中止輸入並回報（ADR 0004）。
+    /// </summary>
+    private bool TryRequireForegroundGame(out GameWindow game, out string status)
     {
-        game = _locator.Find()!;
-        if (game is null) { status = "找不到 AOE2 視窗"; return false; }
+        var found = _locator.Find();
+        if (found is null) { game = null!; status = "找不到 AOE2 視窗"; return false; }
+        game = found;
         if (GetForegroundWindow() != game.Handle)
-        {
-            _ = SetForegroundWindow(game.Handle);
-            Thread.Sleep(80);
-        }
-        if (GetForegroundWindow() != game.Handle) { status = "AOE2 不是前景視窗"; return false; }
+        { status = "遊戲視窗已不在前景，中止輸入"; return false; }
         status = "AOE2 已在前景";
         return true;
     }
 
-    private bool TryMove(double normalizedX, double normalizedY, out GameWindow game, out string status)
+    private bool TryResolveScreenPoint(double normalizedX, double normalizedY,
+        out GameWindow game, out int screenX, out int screenY, out string status)
     {
-        if (!TryFocusGame(out game, out status)) return false;
+        screenX = 0;
+        screenY = 0;
+        var found = _locator.Find();
+        if (found is null) { game = null!; status = "找不到 AOE2 視窗"; return false; }
+        game = found;
+        if (!GetWindowRect(game.Handle, out var bounds))
+        {
+            status = $"無法讀取 AOE2 視窗範圍，Win32={Marshal.GetLastWin32Error()}";
+            return false;
+        }
+        screenX = bounds.Left + (int)Math.Round((bounds.Right - bounds.Left) * normalizedX);
+        screenY = bounds.Top + (int)Math.Round((bounds.Bottom - bounds.Top) * normalizedY);
+        status = $"目標螢幕座標 {screenX},{screenY}";
+        return true;
+    }
+
+    private bool TryMoveCursor(GameWindow game, double normalizedX, double normalizedY, out string status)
+    {
         if (!GetWindowRect(game.Handle, out var bounds))
         { status = $"無法讀取 AOE2 視窗範圍，Win32={Marshal.GetLastWin32Error()}"; return false; }
         var x = bounds.Left + (int)Math.Round((bounds.Right - bounds.Left) * normalizedX);
@@ -259,14 +314,60 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
         if (!SetCursorPos(x, y)) { status = $"無法移動滑鼠，Win32={Marshal.GetLastWin32Error()}"; return false; }
         if (!GetCursorPos(out var actual) || Math.Abs(actual.X - x) > 2 || Math.Abs(actual.Y - y) > 2)
         { status = $"游標位置讀回不符：目標 {x},{y}，實際 {actual.X},{actual.Y}"; return false; }
+        OnSyntheticCursorMoved?.Invoke(x, y);
         status = $"游標已移至 {x},{y}";
         return true;
     }
 
-    private static Input MouseInput(uint flags) => new() { Type = 0, Data = new InputUnion { Mouse = new MouseInputData { Flags = flags } } };
+    private bool TryShowClickPreview(int screenX, int screenY, CancellationToken cancellationToken, out string status)
+    {
+        status = "";
+        if (cancellationToken.IsCancellationRequested) { status = "程序已由使用者停止"; return false; }
+        if (BeforeMouseClickAsync is not { } preview) return true;
+        try
+        {
+            preview(screenX, screenY, cancellationToken).AsTask().GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            status = "程序已由使用者停止";
+            return false;
+        }
 
-    private static Input KeyboardInput(ushort scanCode, uint flags) =>
-        new() { Type = 1, Data = new InputUnion { Keyboard = new KeyboardInputData { ScanCode = scanCode, Flags = flags } } };
+        if (cancellationToken.IsCancellationRequested) { status = "程序已由使用者停止"; return false; }
+        return true;
+    }
+
+    /// <summary>可立即中斷的延遲：取消時回傳 false，呼叫端必須停止後續輸入。</summary>
+    private static bool WaitInterruptible(int milliseconds, CancellationToken cancellationToken)
+    {
+        if (milliseconds <= 0) return !cancellationToken.IsCancellationRequested;
+        return !cancellationToken.WaitHandle.WaitOne(milliseconds);
+    }
+
+    /// <summary>所有合成輸入都帶上魔數，讓低階 Hook 能區分自家輸入與實體輸入。</summary>
+    private static Input MouseInput(uint flags) => new()
+    {
+        Type = 0,
+        Data = new InputUnion
+        {
+            Mouse = new MouseInputData { Flags = flags, ExtraInfo = CoPilotArbitrator.SyntheticInputMagicTag },
+        },
+    };
+
+    private static Input KeyboardInput(ushort scanCode, uint flags) => new()
+    {
+        Type = 1,
+        Data = new InputUnion
+        {
+            Keyboard = new KeyboardInputData
+            {
+                ScanCode = scanCode,
+                Flags = flags,
+                ExtraInfo = CoPilotArbitrator.SyntheticInputMagicTag,
+            },
+        },
+    };
 
     [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public InputUnion Data; }
     [StructLayout(LayoutKind.Explicit, Size = 32)] private struct InputUnion

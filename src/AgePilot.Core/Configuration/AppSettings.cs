@@ -32,6 +32,23 @@ public sealed class AppSettings
     public string GamePlanContractId { get; set; } = GamePlanContractCatalog.Legacy.Id;
     public int LlmSeed { get; set; } = -1;
 
+    // --- 經濟助手與人類介入仲裁 ---
+    public bool EnableRuntimeMaintenance { get; set; } = true;
+    public bool EnableAutoAgeUp { get; set; } = false;
+    public int KeyboardResumeDelayMs { get; set; } = 1500;
+    public int MouseResumeDelayMs { get; set; } = 3000;
+    public int MouseInterruptDeadzonePx { get; set; } = 15;
+    public int TargetPreviewDurationMs { get; set; } = 120;
+    public bool EnableControlFrameOverlay { get; set; } = true;
+    public bool EnableStatusPillOverlay { get; set; } = true;
+
+    // --- 資源小地圖錨點熱鍵與儲存路徑 ---
+    public string ResourceAnchorsPath { get; set; } = "config/resource-anchors.json";
+    public string AnchorFoodHotKey { get; set; } = "Alt+1";
+    public string AnchorWoodHotKey { get; set; } = "Alt+2";
+    public string AnchorGoldHotKey { get; set; } = "Alt+3";
+    public string AnchorStoneHotKey { get; set; } = "Alt+4";
+
     public void Validate()
     {
         if (string.IsNullOrWhiteSpace(HudProfilePath)) throw new InvalidDataException("HUD profile path is required.");
@@ -39,6 +56,12 @@ public sealed class AppSettings
         if (ScanIntervalMilliseconds is < 250 or > 5000) throw new InvalidDataException("Scan interval must be between 250 and 5000 milliseconds.");
         _ = Automation.GlobalHotKeyParser.Parse(AutomationStartHotKey);
         _ = Automation.GlobalHotKeyParser.Parse(AutomationStopHotKey);
+        _ = Automation.GlobalHotKeyParser.Parse(AnchorFoodHotKey);
+        _ = Automation.GlobalHotKeyParser.Parse(AnchorWoodHotKey);
+        _ = Automation.GlobalHotKeyParser.Parse(AnchorGoldHotKey);
+        _ = Automation.GlobalHotKeyParser.Parse(AnchorStoneHotKey);
+        if (string.IsNullOrWhiteSpace(ResourceAnchorsPath))
+            throw new InvalidDataException("必須指定資源錨點儲存路徑。");
         if (AutomationStartHotKey.Equals(AutomationStopHotKey, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("自動操作的啟用與停止熱鍵不可相同。");
         if (EnableLocalPlanning && (string.IsNullOrWhiteSpace(LlmModelPath) || string.IsNullOrWhiteSpace(VisionProjectorPath) || string.IsNullOrWhiteSpace(LlamaRuntimePath)))

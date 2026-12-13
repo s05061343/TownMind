@@ -1,76 +1,124 @@
-# AgePilot / TownMind 經濟副駕駛需求規格書（Stage 1 — Proposal）
+# Stage 1：需求分析（Proposal）— TownMind 經濟助手即時介入與自動接手改造（`llm` 分支基線）
 
-**狀態**：Confirmed（2026-12-13）  
-**目標專案**：`AgePilot.sln`（`net8.0-windows`、`TreatWarningsAsErrors=true`）  
-**核心定位**：《Age of Empires II: Definitive Edition》真人玩家席位的非侵入式經濟副駕駛。
-
----
-
-## 1. 產品目標
-
-將現有 `TownMind / AgePilot` 從「唯讀 OCR 教練＋半殘自動代打」重構為專注於**經濟輔助**的即時副駕駛：
-
-1. **隨時中斷**：玩家在任何時刻動滑鼠或按鍵，助手立即中止當下未完成的輸入序列並讓出控制權，絕不搶遊戲焦點、不搶選取、不拉走戰場鏡頭。
-2. **隨時介入繼續**：玩家停手超過冷卻門檻後，助手自動重新讀取最新遊戲畫面，無狀態重算當下最高優先權經濟動作並無縫接手，不重複執行玩家剛手動完成的操作。
-3. **明確可視化控制回饋（類 Claude in Chrome）**：助手接管執行時，遊戲視窗四周顯示橘色呼吸發光邊框，頂部中央顯示極簡狀態膠囊（目前動作／恢復倒數＋一鍵急停按鈕），滑鼠點擊地圖前顯示 120ms 目標預告圈。
+- **目標專案**：`https://github.com/s05061343/TownMind`
+- **目標分支與基線 Commit**：`llm`（基線 `9240232de075c81caa8bacd32b38277121b87c24`）
+- **文件版本**：v2.0（依 `llm` 分支現況重編，取代先前誤以 `main` 分支為基線之舊版 `doc/`）
+- **文件狀態**：已確認（4 項開放決策已由使用者定案，Coding Agent 不得自行變更）
 
 ---
 
-## 2. 範圍界定（Scope）
+## 1. 背景與核心痛點（基於 `llm` 分支現況）
 
-### 2.1 In Scope（本次必須完成）
+`llm` 分支已建立完整的底層基礎建設：
+- **遊戲鍵盤/滑鼠輸入**：`config/game-hotkeys/aoe2de-tom.json`（`verified: true`）、`GameHotKeyBindings`、`GameKeySequenceParser`（步驟分隔符號為 `>`）、`WindowsInputSender`（使用 `KEYEVENTF_SCANCODE = 0x0008` 確保 DirectInput 相容）與 `MouseCapabilitySession`。
+- **非阻塞任務帳本（ADR 0020）**：`AutomationController` 已具備 `_awaitingAcceptance` 短期受理視窗、`ActionOutcomeVerifier` 結果驗證與 `_pendingTasks` 背景追蹤，避免長耗時指令（產村 25 秒、蓋房 25 秒）卡死控制迴圈。
+- **決策權層級定義（ADR 0021）**：已定義「安全停止 / 使用者介入 > 進行中短輸入程序 > 有效 LLM Immediate Action > Runtime Maintenance 候選 > Observe / Wait」。
+- **VLM 規劃管線**：`StrategyEngine`、`LlamaServerPlanner`（`Qwen3VL-8B-Instruct`）、`VisualPromptComposer`、`PanelHashTracker` 與 `MinimapAnalyzer`。
 
-1. **真人優先權仲裁機制**
-   - 三態控制權狀態機：`HardStopped`（手動急停）、`Active`（武裝接管中）、`Yielded`（玩家操作中自動退讓）。
-   - 被動只讀低階鍵鼠監聽（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`），使用 `ExtraInfo` Magic Tag（`0x4150494C`）精準區分助手自身輸入與真人輸入，絕不攔截任何輸入、不記錄鍵盤字元。
-   - 鍵盤序列與滑鼠操作每一步前皆檢查中斷旗標；滑鼠點擊完成後自動將游標歸位至介入前位置。
-2. **Claude-in-Chrome 式雙視窗控制層**
-   - `ControlFrameWindow`：貼齊 AOE2 視窗的全螢幕滑鼠穿透發光邊框視窗（`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`）＋點擊前 120ms 目標預告圈。
-   - `StatusPillWindow`：貼齊 AOE2 頂部中央偏下的極簡狀態膠囊（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`，不設穿透），顯示當下狀態與一鍵直接急停按鈕（不彈確認視窗）。
-   - 所有覆蓋視窗（`OverlayWindow`、`ControlFrameWindow`、`StatusPillWindow`）皆套用 `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`，防止畫面擷取拍到自身 UI。
-3. **無狀態即時經濟決策**
-   - **不斷村（`QueueVillager`）**：優先使用左上角全域佇列（Global Queue）模板比對確認 TC 是否正在生村；若尚未提供模板圖檔，退回 `14500ms` 冷卻節流（對應 1.7x 遊戲速度下 1 名村民約 14.7 秒）。預設改用 `Ctrl+Shift+H,Q`（全選 TC 不切鏡頭）。
-   - **自動補房（`BuildHouse`）**：人口空間 `<= 2` 且木頭 `>= 25` 時觸發；按 `.` 後透過 `SelectionPanelRegion` 像素變化確認選到閒置村民，按 `B,Q` 後掃描 8 點螺旋座標並以遊戲內合法綠色地基預覽判定可建空地，無合法點則按 `Escape` 取消。
-   - **派閒置村民採資源（`AssignIdleVillager`）**：讀取 HUD 閒置村民數；本期以小地圖熱鍵標記錨點（`Alt+1` 食、`Alt+2` 木、`Alt+3` 金、`Alt+4` 石）作為目標來源，並在 `AgePilot.Core` 定義 `IResourceTargetProvider` 抽象介面，預留未來抽換本機視覺偵測模型（如 ONNX/YOLO）而不更動規劃器與控制器。
-   - **自動升時代（`AdvanceFeudal` / `AdvanceCastle`）**：保留為獨立可選開關 `EnableAutoAgeUp`，**預設關閉（`false`）**。
-4. **基礎重構、效能修復與解析度支援**
-   - 刪除無效 RGB 世界分析器（`GenericWorldAnalyzer`）、舊版 `AutomationPolicy`、`GenericEconomicPlanner` 與軍事自動循環。
-   - 修復 `WindowsGdiFrameCapture` 每幀重複配置 14.7MB 緩衝區與 `LiveCoachService` `.ToArray()` 複製。
-   - 接通 `Aoe2InstallationCatalog`，在 Dashboard 提供一鍵從 AOE2 安裝目錄匯入 `hotkeys.json`。
-   - 將自動化控制迴圈完全移出 WPF UI 執行緒。
-   - 正式驗收環境維持 `2560×1440` 繁中 HUD 50% 無邊框全螢幕，並同步提供 `config/hud/aoe2de-zh-tw-1920x1080-50.json` 等比例換算 Profile（在補齊 1080p 實機截圖回歸樣本前明確標示為等比例換算支援）。
+但對「**人類玩家隨時接管、放手自動續跑的即時經濟助手**」目標而言，目前仍有以下關鍵缺口：
 
-### 2.2 Out of Scope（明確排除，禁止實作）
-
-1. 軍事自動產兵循環、自動控兵、防守或進攻。
-2. 自動修改 TC 集結點（Gather Point）。
-3. 除房屋以外的經濟建築自動選址與建造（伐木場、採礦營地、磨坊、農田、市集、鐵匠鋪）。
-4. Local LLM（ADR 0007 暫緩，不納入本次範圍）。
-5. 任何侵入式手段（遊戲程序 Hook、DLL 注入、讀取遊戲記憶體、修改遊戲檔案或攔截封包）。
-6. 新增第三方 NuGet 套件或更改 `TargetFramework`。
+1. **缺乏人類輸入仲裁（Human-in-the-Loop Arbitration）**：
+   - `WindowsInputSender` 尚未標記合成輸入（`ExtraInfo` 未設魔數），系統無法區分「玩家自己動滑鼠/按鍵盤」與「程式送出的輸入」。
+   - `AutomationController` 目前只有開（`Enabled`）與關（`Disabled`）；呼叫 `Disable()` 時會把所有背景 `_pendingTasks` 一併標記為 `Failed`，無法做到「玩家介入時立刻讓出（`Yielded`）、背景既有已受理任務照常追蹤、玩家停手後自動接手（`Active`）」。
+2. **ADR 0021 的 Runtime Maintenance 尚未落地，且過度綁定 LLM**：
+   - `AutomationController.TryRunFromUpdate` 目前僅消費 `update.Plan?.VisualDecision`。若未啟動本機 `llama-server`（或 `EnableLocalPlanning == false`），或 LLM 處於推理延遲期間，經濟維護（產村、蓋房、派閒置村民）完全停擺。
+   - `GameActionRegistry` 中的 `GatherFood`、`GatherWood`、`GatherGold`、`AdvanceAge` 目前皆為未實作（`return false`）；`TryBuildHouse` 僅使用 6 個硬編碼固定點（`HousePlacementCandidates`），未偵測建築綠色預覽框，在樹木或既有建築阻擋時容易失敗。
+3. **控制視覺回饋缺乏 Claude-in-Chrome 級別的即時掌控感**：
+   - 現有 `OverlayWindow` 為傳統靜態建議卡片，沒有「全螢幕呼吸發光邊框（執行中明確提示、讓出時瞬退）」、沒有「點擊前 120ms 目標預覽圈」、也沒有「頂部置中不搶焦點且一鍵直停（無確認視窗）的浮動狀態膠囊」。
+   - 現有覆蓋視窗未強制套用 `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)`，存在被畫面擷取或 VLM 截圖反讀到自家 UI 的風險。
+4. **解析度設定檔僅覆蓋 1440p**：
+   - 現有 `config/hud/aoe2de-zh-tw-2560x1440-50.json` 僅支援 2560×1440，尚未提供 1920×1080 比例對應檔。
 
 ---
 
-## 3. 已鎖定預設參數與約束
+## 2. 專案目標（Goals）
 
-| 項目 | 鎖定值 | 說明 |
+1. **零延遲人類優先權（Human-First Arbitration）**：
+   - 玩家隨時移動滑鼠超過死區（預設 `15px`）或按下任何實體按鍵，系統須在 **≤ 50ms** 內中止當前輸入程序並切換至 `Yielded`。
+   - `Yielded` 狀態下不得送出任何鍵盤或滑鼠輸入，但 **保留** ADR 0020 帳本中已受理（`Accepted`）的背景 `_pendingTasks` 繼續對帳，避免玩家介入導致重複派工。
+   - 玩家停止操作達靜默門檻（鍵盤 `1500ms`、滑鼠 `3000ms`）後自動回到 `Active`，從最新一幀 `GameState` 重新評估決策，絕不續跑中斷前的殘留步驟。
+2. **完整落地 ADR 0021 Runtime Maintenance（可獨立於 LLM 運作）**：
+   - 即使 `EnableLocalPlanning == false` 或 LLM 離線，經濟助手仍能穩定執行：`QueueVillager`、`BuildHouse`（升級為動態綠色預覽框掃描）、`GatherFood` / `GatherWood` / `GatherGold`（小地圖錨點右鍵派遣）。
+   - 當 `EnableLocalPlanning == true` 且 LLM 有有效 `VisualDecision` 時，嚴格遵守 ADR 0021 優先序（LLM Immediate Action 優先於 Runtime Maintenance，但仍受 `CoPilotArbitrator` 與安全狀態檢查約束）。
+3. **Claude-in-Chrome 風格控制 UX**：
+   - 全螢幕點擊穿透發光邊框（`ControlFrameWindow`）+ 點擊前 120ms 目標預覽圈。
+   - 頂部置中不搶焦點浮動狀態膠囊（`StatusPillWindow`），顯示狀態、目前動作或自動接手倒數，並提供一鍵「停止」按鈕（直接進入 `HardStopped`，不跳確認彈窗）。
+   - 所有覆蓋視窗套用 `WDA_EXCLUDEFROMCAPTURE = 0x00000011`，確保 `PrintWindow` / 畫面擷取完全免疫自家 UI 污染。
+4. **保留 `llm` 分支既有資產零破壞**：
+   - 完整保留 `Qwen3VL` / `StrategyEngine` / `LlamaServerPlanner` / `VisualPromptComposer` / `MinimapAnalyzer` / `ActionOutcomeVerifier` / `aoe2de-tom.json` / `KEYEVENTF_SCANCODE` 與現有 29 項自動化測試，全部通過且零編譯警告（`TreatWarningsAsErrors=true`）。
+
+---
+
+## 3. 範圍界定（In Scope / Out of Scope）
+
+### In Scope（本次必須實作）
+1. **輸入仲裁與合成輸入辨識（M1）**：
+   - `CoPilotArbitrator` 四狀態機：`HardStopped`、`ArmedIdle`、`Active`、`Yielded`。
+   - `HumanInputMonitor`（Win32 Low-Level Hook `WH_MOUSE_LL` + `WH_KEYBOARD_LL`），透過 `dwExtraInfo == 0x4150494C` 過濾程式合成輸入。
+   - `WindowsInputSender` 保留 `KEYEVENTF_SCANCODE`，於每筆 `SendInput` 寫入 `SyntheticInputMagicTag`，並在每一步操作前檢查 `CancellationToken` 與中斷條件。
+2. **資源目標抽象與動態建屋偵測（M2）**：
+   - **已定案決策 #1（方案 C）**：定義 `IResourceTargetProvider` 介面；本次實作 `UserAnchoredMinimapTargetProvider`，透過全域熱鍵 `Alt+1`（食物）、`Alt+2`（木材）、`Alt+3`（黃金）、`Alt+4`（石頭）紀錄游標所在的小地圖正規化座標（持久化於本機設定檔），未來可直接替換為本機 ONNX / 視覺偵測實作而無須修改控制器或規劃器。
+   - 實作 `BuildFootprintScanner`：進入蓋房放置模式後，掃描戰場區域（`BattlefieldRegion`）候選點並比對綠色可建造預覽像素比例，取代原本盲點 6 個硬編碼點；並搭配命令面板選取變化偵測（`SelectionPanelDiff`，重用 `HudProfile.CommandPanelRegion`）避免在未選到村民時空按熱鍵。
+3. **ADR 0021 Runtime Maintenance 與經濟動作補齊（M3）**：
+   - **已定案決策 #2**：核心經濟動作範圍為 `QueueVillager`、`BuildHouse`、`GatherFood`、`GatherWood`、`GatherGold`；`AdvanceAge` 實作動作流程但由設定開關 `EnableAutoAgeUp`（預設 `false`）控制，僅在使用者明確開啟時啟用。
+   - 實作 `RuntimeMaintenancePlanner`（確定性經濟規則優先序：`BuildHouse` > `QueueVillager` > `AdvanceAge`（選配） > `GatherFood/Wood/Gold`）。
+   - 擴充 `ProcedureStepKind` 支援小地圖右鍵（`MinimapRightClick`）以執行閒置村民派遣。
+4. **控制器與 ADR 0020 帳本整合（M4）**：
+   - 改造 `AutomationController` 整合 `CoPilotArbitrator`、ADR 0021 決策權仲裁、`RuntimeMaintenancePlanner` 與既有的 `_awaitingAcceptance` / `_pendingTasks` 帳本。
+   - 實作 `Yielded`（保留已受理 `_pendingTasks`、取消進行中輸入）與 `HardStopped`（強制中止並清空未決受理）之差異化行為。
+5. **Claude-in-Chrome 風格控制 UI（M5）**：
+   - 新增 `ControlFrameWindow`（全螢幕點擊穿透、`#E87B35` 橘色呼吸邊框、120ms 目標預覽圈）與 `StatusPillWindow`（頂部置中 `WS_EX_NOACTIVATE`、狀態燈號、動作文字/倒數、一鍵直停按鈕）。
+   - 所有覆蓋視窗（含既有 `OverlayWindow`）套用 `SetWindowDisplayAffinity(hwnd, 0x00000011)`。
+   - 在 `DashboardWindow` 新增經濟助手與仲裁參數設定控制項。
+6. **解析度設定檔與擷取資源優化（M6）**：
+   - **已定案決策 #4**：保留 `2560×1440` zh-TW HUD 50% 為正式回歸基準，新增 `config/hud/aoe2de-zh-tw-1920x1080-50.json`（等比例映射，註明待實機 1080p 截圖微調）。
+   - `HudProfile` 新增可選欄位 `IdleVillagerRegion` 與 `GlobalQueueRegion`（向後相容）。
+   - `WindowsGdiFrameCapture` 重用相容 DC / Bitmap 並實作 `IDisposable`，減少每幀 GDI 物件建立/銷毀開銷。
+7. **自動化測試與驗證（M7）**：
+   - 保留現有 29 項測試全數通過，並新增覆蓋仲裁狀態機、資源錨點、綠色建築框掃描、Runtime Maintenance、帳本讓出語意與 1080p Profile 驗證之單元與整合測試。
+
+### Out of Scope（明確排除，Coding Agent 嚴禁擅自實作）
+- 修改城鎮中心集結點（TC Gather Point）。
+- 房屋以外的其他經濟建築（伐木場、採礦營地、磨坊、農田、市集、兵工廠等）。
+- 軍事單位微操、斥候自動探索、外交或聊天自動回覆。
+- 記憶體讀取、DLL 注入或任何侵入式遊戲修改（維持 100% 非侵入式畫面擷取 + 合法作業系統輸入）。
+- 訓練或打包新的 ONNX 視覺模型（本次僅完成 `IResourceTargetProvider` 介面與 `UserAnchoredMinimapTargetProvider`）。
+
+---
+
+## 4. 已確認之系統預設參數（不可任意更動）
+
+| 參數名稱 | 預設值 | 說明 |
 |---|---|---|
-| `TargetFramework` | `net8.0-windows` | 維持 `Directory.Build.props`，`TreatWarningsAsErrors=true` |
-| `KeyboardResumeDelayMs` | `1500` ms | 真人停手後恢復純鍵盤動作之延遲 |
-| `MouseResumeDelayMs` | `3000` ms | 真人停手後恢復滑鼠動作之延遲 |
-| `MouseInterruptDeadzonePx` | `15` px | 滑鼠移動防抖門檻（避免桌面微震誤觸退讓） |
-| `VillagerQueueFallbackCooldownMs` | `14500` ms | 無全域佇列模板時之生村節流 |
-| `EnableMouseEconomicActions` | `true` | 允許補房與派閒置村民 |
-| `EnableAutoAgeUp` | `false` | 預設關閉自動升時代 |
-| `AutomationStartHotKey` / `Stop` | `Ctrl+F10` / `Ctrl+F12` | 急停不彈確認視窗 |
-| 小地圖資源標記熱鍵 | `Alt+1` / `2` / `3` / `4` | 依序標記 食 / 木 / 金 / 石 |
-| 正式驗收基準環境 | `2560×1440` 繁中 HUD 50% | 無邊框全螢幕；另附 `1920×1080` 等比例換算 Profile |
+| `KeyboardResumeDelayMs` | `1500` | 鍵盤實體輸入後自動恢復延遲（毫秒） |
+| `MouseResumeDelayMs` | `3000` | 滑鼠實體移動/點擊後自動恢復延遲（毫秒） |
+| `MouseInterruptDeadzonePx` | `15` | 判定為人類移動滑鼠的歐氏距離門檻（像素） |
+| `EnableAutoAgeUp` | `false` | 是否允許經濟助手自動點擊升級時代 |
+| `EnableRuntimeMaintenance` | `true` | 是否啟用確定性經濟維護迴圈（即使 LLM 離線仍可運作） |
+| `HardStopHotKey` | `Ctrl+F12` | 緊急硬停止全域熱鍵（複用 `AutomationStopHotKey`，不跳確認窗） |
+| `AnchorFoodHotKey` | `Alt+1` | 紀錄游標所在小地圖位置為食物錨點 |
+| `AnchorWoodHotKey` | `Alt+2` | 紀錄游標所在小地圖位置為木材錨點 |
+| `AnchorGoldHotKey` | `Alt+3` | 紀錄游標所在小地圖位置為黃金錨點 |
+| `AnchorStoneHotKey` | `Alt+4` | 紀錄游標所在小地圖位置為石頭錨點 |
+| `TargetPreviewDurationMs` | `120` | 執行滑鼠點擊前在目標座標顯示預覽圈的時間（毫秒） |
+| `SyntheticInputMagicTag` | `0x4150494C` (`"APIL"`) | 寫入 Win32 `INPUT.dwExtraInfo` 之魔數 |
 
 ---
 
-## 4. 驗收標準
+## 5. 驗收標準（Acceptance Criteria）
 
-1. **即時中斷**：助手送出鍵盤序列或顯示 120ms 目標預告圈期間，真人按任意鍵、點擊滑鼠或移動滑鼠超過 15px，橘色邊框於 150ms 內熄滅，剩餘按鍵與滑鼠動作立即中止。
-2. **無狀態恢復**：真人停手超過 `1500ms`（鍵盤）或 `3000ms`（滑鼠）後自動切回 `Active`，依最新畫面決定單一最高優先權動作，不重複執行玩家剛完成的動作。
-3. **無自拍與零退化**：所有覆蓋視窗啟用 `WDA_EXCLUDEFROMCAPTURE`；既有 24/24 HUD 截圖回歸測試維持 100% 通過。
-4. **建置與自動測試**：`dotnet build AgePilot.sln` 0 Warning、0 Error；`dotnet run --project tests/AgePilot.Tests` 全數通過。
+1. **建置與既有回歸零破壞**：
+   - `dotnet build AgePilot.sln` 0 Error、0 Warning（`TreatWarningsAsErrors=true`）。
+   - `dotnet run --project tests/AgePilot.Tests/AgePilot.Tests.csproj` 原有 29 項 + 本次新增測試全數 `PASS`。
+2. **仲裁即時性與安全性**：
+   - 模擬人類鍵盤或滑鼠移動 ≥ `15px` 時，`CoPilotArbitrator` 立即轉為 `Yielded` 並觸發進行中 `CancellationToken`；合成輸入（`dwExtraInfo == 0x4150494C`）與 < `15px` 微抖動不觸發讓出。
+   - `Yielded` 期間 `_pendingTasks` 既有已受理項目不會被標記為 `Failed`，仍正常透過 `ActionOutcomeVerifier` 對帳。
+   - 停止輸入滿 `1500ms`（鍵盤）或 `3000ms`（滑鼠）後自動回到 `Active` 並依最新 `GameState` 重新規劃。
+   - 按下 `Ctrl+F12` 或點擊膠囊「停止」按鈕後立即進入 `HardStopped`，不跳確認視窗，且不會自動恢復。
+3. **經濟維護與資源錨點**：
+   - 在 `EnableLocalPlanning == false` 下，系統可獨立產出 `BuildHouse`、`QueueVillager`、`GatherFood/Wood/Gold` 動作（缺錨點時 `Gather*` 安全略過不報錯）。
+   - `BuildFootprintScanner` 在合成測試影像中能準確選出綠色像素比例最高的有效點，無綠框時安全回退不亂點。
+4. **覆蓋 UI 隔離性**：
+   - `ControlFrameWindow`、`StatusPillWindow`、`OverlayWindow` 建立 `Hwnd` 後均呼叫 `SetWindowDisplayAffinity(hwnd, 0x00000011)`；`ControlFrameWindow` 全程點擊穿透，`StatusPillWindow` 點擊「停止」不搶走遊戲視窗焦點。
+5. **1080p 設定檔合法性**：
+   - `HudProfileLoader.Load("config/hud/aoe2de-zh-tw-1920x1080-50.json")` 通過 `Validate()`（含必填 `BattlefieldRegion` 與所有 `HudField`）。

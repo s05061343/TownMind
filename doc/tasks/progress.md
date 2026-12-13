@@ -1,37 +1,20 @@
-# 任務拆解全局進度（Stage 4 — Progress）
+# Stage 4：全局任務進度追蹤（`doc/tasks/progress.md`）
 
-**依據**：`doc/proposal.md`、`doc/high-level-design.md`、`doc/detailed-design.md`  
-**派工規則**：嚴格遵守依賴順序；同批次無相依模組（例如 M3 與 M4）可平行派工，但 M6 必須等 M1～M5 全數完成後才可啟動。
+- **目標分支**：`llm`（基線 `9240232de075c81caa8bacd32b38277121b87c24`）
+- **對應設計**：`doc/proposal.md`、`doc/high-level-design.md`、`doc/detailed-design.md`
+- **執行順序**：M1 → M2 → M3 → M4 → M5 → M6 → M7（嚴禁跳步或合併未驗證模組）
 
----
+| 模組 | 任務清單檔案 | 狀態 | 依賴 | 驗收門檻 |
+|---|---|---|---|---|
+| **M1** | [01-arbitration-and-input-guard.md](01-arbitration-and-input-guard.md) | `[x]` 完成（2026-12-13） | 無 | `CoPilotArbitrator`、`HumanInputMonitor`、`WindowsInputSender` 魔數與可中斷實作完成，`dotnet build` 0 Warning |
+| **M2** | [02-resource-targets-and-footprint.md](02-resource-targets-and-footprint.md) | `[ ]` 待實作 | 無 | `IResourceTargetProvider`、`BuildFootprintScanner`、`SelectionPanelDiff` 完成，`dotnet build` 0 Warning |
+| **M3** | [03-runtime-maintenance-and-procedures.md](03-runtime-maintenance-and-procedures.md) | `[ ]` 待實作 | M2 | `RuntimeMaintenancePlanner`、`GameActionRegistry` 補齊 `Gather*`/`AdvanceAge` 與 `MinimapRightClick`，`dotnet build` 0 Warning |
+| **M4** | [04-controller-ledger-integration.md](04-controller-ledger-integration.md) | `[ ]` 待實作 | M1, M2, M3 | `AutomationController` 整合仲裁 + ADR 0020/0021 + 動態綠框建屋，既有 29 項測試全數通過 |
+| **M5** | [05-claude-style-overlay-ux.md](05-claude-style-overlay-ux.md) | `[ ]` 待實作 | M1, M4 | `ControlFrameWindow`、`StatusPillWindow`、`WindowCaptureExclusion`、`DashboardWindow` 設定 UI 完成，`dotnet build` 0 Warning |
+| **M6** | [06-hud-profiles-and-capture.md](06-hud-profiles-and-capture.md) | `[ ]` 待實作 | 無 | `HudProfile` 選用欄位、`1920x1080` 設定檔、`WindowsGdiFrameCapture` GDI 重用完成 |
+| **M7** | [07-verification-and-tests.md](07-verification-and-tests.md) | `[ ]` 待實作 | M1–M6 | 新增 8 項測試全數納入 `AgePilot.Tests`（總計 37/37 PASS），`dotnet build` 0 Warning |
 
-## 模組執行總表
-
-| 順序 | 模組 ID | 任務檔案 | 所屬專案 | 前置依賴 | 狀態 |
-|---|---|---|---|---|---|
-| 1 | M1 | `doc/tasks/01-cleanup-and-settings.md` | `Core`, `Vision`, `config` | 無 | `[ ] Pending` |
-| 2 | M2 | `doc/tasks/02-core-arbitration-planner.md` | `AgePilot.Core` | M1 | `[ ] Pending` |
-| 3 | M3 | `doc/tasks/03-vision-hud-and-scanner.md` | `AgePilot.Vision` | M1, M2 | `[ ] Pending` |
-| 4 | M4 | `doc/tasks/04-win32-input-and-monitor.md` | `AgePilot.App` | M1, M2 | `[ ] Pending` |
-| 5 | M5 | `doc/tasks/05-visual-control-layer.md` | `AgePilot.App` | M2 | `[ ] Pending` |
-| 6 | M6 | `doc/tasks/06-controller-and-ui-wiring.md` | `AgePilot.App` | M1～M5 | `[ ] Pending` |
-| 7 | M7 | `doc/tasks/07-docs-and-verification.md` | `doc`, `AgePilot.Tests` | M6 | `[ ] Pending` |
-
----
-
-## 依賴圖（DAG）
-
-```text
-M1 (清理與設定)
- └──▶ M2 (Core 仲裁器與規劃器)
-       ├──▶ M3 (Vision HUD 與綠框掃描) ──┐
-       ├──▶ M4 (Win32 Hook 與可中斷輸入) ─┼──▶ M6 (背景控制器與 UI 接線) ──▶ M7 (文件同步與測試驗收)
-       └──▶ M5 (Claude 式發光邊框與膠囊) ─┘
-```
-
----
-
-## 驗證閘門（每個模組完成必跑）
-- M1～M5：各自對應專案編譯通過（M1 後暫時允許 `AgePilot.App` 與 `AgePilot.Tests` 尚未接線，或直接於 M6 完成後全方案 0 Warning）。
-- M6：`dotnet build AgePilot.sln` 必須 0 Warning、0 Error。
-- M7：`dotnet build AgePilot.sln` + `dotnet run --project tests/AgePilot.Tests` 全部通過。
+## 全局檢核紀錄
+- [ ] 所有模組完成且 `dotnet build AgePilot.sln` 通過（0 Error, 0 Warning）
+- [ ] `dotnet run --project tests/AgePilot.Tests/AgePilot.Tests.csproj` 全數通過（37/37）
+- [ ] 確認未破壞 `llm` 既有功能（`StrategyEngine`、`LlamaServerPlanner`、`ActionOutcomeVerifier`、`aoe2de-tom.json`、`KEYEVENTF_SCANCODE`）
