@@ -58,7 +58,8 @@ public sealed record PlanningEvent(
     DateTimeOffset At,
     PlanUpdateScope Scope = PlanUpdateScope.Minor,
     string? NodeId = null,
-    PreviousActionResult Result = PreviousActionResult.NotApplicable);
+    PreviousActionResult Result = PreviousActionResult.NotApplicable,
+    PendingGameTask? Task = null);
 
 public sealed record SituationContext(
     GameState State,
@@ -69,7 +70,8 @@ public sealed record SituationContext(
     DateTimeOffset CapturedAt,
     VisualObservation? Visual = null,
     StrategyDirective? Directive = null,
-    PlanUpdateScope AllowedUpdateScope = PlanUpdateScope.Major);
+    PlanUpdateScope AllowedUpdateScope = PlanUpdateScope.Major,
+    IReadOnlyList<PendingGameTask>? PendingTasks = null);
 
 public sealed record VisualImage(
     string Name,

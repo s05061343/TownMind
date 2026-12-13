@@ -33,7 +33,10 @@ public sealed record GameActionProcedure(
     Postcondition Post,
     TimeSpan Timeout,
     string Description,
-    IReadOnlyList<ResourceCost> Costs);
+    IReadOnlyList<ResourceCost> Costs,
+    ActionDispatchPolicy DispatchPolicy = ActionDispatchPolicy.ReturnAfterCommandAccepted,
+    Postcondition? CompletionPost = null,
+    TimeSpan? CompletionTimeout = null);
 
 /// <summary>
 /// 具名動作 → 寫死程序的對應表（ADR 0015）。
@@ -58,7 +61,8 @@ public static class GameActionRegistry
         GameAge? currentAge,
         out GameActionProcedure procedure,
         out string blockedReason,
-        int housePlacementIndex = 0)
+        int housePlacementIndex = 0,
+        IReadOnlyList<PendingGameTask>? pendingTasks = null)
     {
         procedure = null!;
         blockedReason = "";
@@ -68,13 +72,14 @@ public static class GameActionRegistry
             case GameActionKind.Observe:
             case GameActionKind.Wait:
                 procedure = new(kind, [], Postcondition.None, TimeSpan.FromSeconds(30),
-                    kind == GameActionKind.Observe ? "重新觀察畫面" : "等待", []);
+                    kind == GameActionKind.Observe ? "重新觀察畫面" : "等待", [],
+                    ActionDispatchPolicy.WaitForRecheck);
                 return true;
 
             case GameActionKind.QueueVillager:
                 if (state?.Population?.IsUsable != true || state.PopulationCap?.IsUsable != true)
                 { blockedReason = "OCR 無法可靠讀取人口，不送出生產村民動作"; return false; }
-                var remainingPopulation = state.PopulationCap.Value.GetValueOrDefault() - state.Population.Value.GetValueOrDefault();
+                var remainingPopulation = ProjectedPopulationSpace(state, pendingTasks);
                 if (remainingPopulation <= 2)
                 { blockedReason = $"人口剩餘空間只有 {remainingPopulation}，必須先建造房屋"; return false; }
                 return TryTownCenterKeyboard(kind, bindings, state, "queueVillager",
@@ -85,7 +90,10 @@ public static class GameActionRegistry
                 return false;
 
             case GameActionKind.BuildHouse:
-                return TryBuildHouse(bindings, state, housePlacementIndex, out procedure, out blockedReason);
+                if (pendingTasks?.Any(task => task.Kind == GameActionKind.BuildHouse &&
+                        task.State is PendingTaskState.Issued or PendingTaskState.Accepted) == true)
+                { blockedReason = "已有房屋建造工作進行中，不重複派工"; return false; }
+                return TryBuildHouse(bindings, state, housePlacementIndex, pendingTasks, out procedure, out blockedReason);
 
             case GameActionKind.GatherFood:
             case GameActionKind.GatherWood:
@@ -103,6 +111,7 @@ public static class GameActionRegistry
         GameHotKeyBindings bindings,
         GameState? state,
         int placementIndex,
+        IReadOnlyList<PendingGameTask>? pendingTasks,
         out GameActionProcedure procedure,
         out string blockedReason)
     {
@@ -113,7 +122,7 @@ public static class GameActionRegistry
         if (!HasAffordableResources(state, [new(TrackedResource.Wood, 25)], out blockedReason)) return false;
         if (state?.Population?.IsUsable != true || state.PopulationCap?.IsUsable != true)
         { blockedReason = "OCR 無法可靠讀取人口，不送出建造房屋動作"; return false; }
-        var remaining = state.PopulationCap.Value.GetValueOrDefault() - state.Population.Value.GetValueOrDefault();
+        var remaining = ProjectedPopulationSpace(state, pendingTasks);
         if (remaining > 2)
         { blockedReason = $"人口空間仍有 {remaining}，暫不建造房屋"; return false; }
 
@@ -128,9 +137,11 @@ public static class GameActionRegistry
                 new(ProcedureStepKind.Delay, DelayMs: UiSettleMs),
                 new(ProcedureStepKind.WorldClick, X: candidate.X, Y: candidate.Y),
             ],
-            new(PostconditionKind.PopulationCapIncrease), TimeSpan.FromSeconds(90),
+            new(PostconditionKind.ResourceSpent, TrackedResource.Wood, 25), TimeSpan.FromSeconds(2),
             $"建造房屋（候選 {placementIndex % HousePlacementCandidates.Length + 1}）",
-            [new(TrackedResource.Wood, 25)]);
+            [new(TrackedResource.Wood, 25)],
+            ActionDispatchPolicy.ReturnAfterCommandAccepted,
+            new(PostconditionKind.PopulationCapIncrease), TimeSpan.FromSeconds(90));
         blockedReason = "";
         return true;
     }
@@ -166,7 +177,10 @@ public static class GameActionRegistry
             new(PostconditionKind.ResourceSpent, costs[0].Resource, costs[0].Amount),
             TimeSpan.FromSeconds(6),
             description,
-            costs);
+            costs,
+            ActionDispatchPolicy.ReturnAfterCommandAccepted,
+            kind == GameActionKind.QueueVillager ? new(PostconditionKind.PopulationIncrease) : null,
+            kind == GameActionKind.QueueVillager ? TimeSpan.FromSeconds(45) : null);
         blockedReason = "";
         return true;
     }
@@ -178,6 +192,16 @@ public static class GameActionRegistry
         GameAge.Castle => [new(TrackedResource.Food, 1000), new(TrackedResource.Gold, 800)],
         _ => [],
     };
+
+    /// <summary>已接受但尚未出生的村民也占用未來人口空間，避免連續 enqueue 導致卡人口。</summary>
+    public static int ProjectedPopulationSpace(GameState state, IReadOnlyList<PendingGameTask>? pendingTasks)
+    {
+        var current = state.Population?.Value.GetValueOrDefault() ?? 0;
+        var cap = state.PopulationCap?.Value.GetValueOrDefault() ?? 0;
+        var queuedVillagers = pendingTasks?.Count(task => task.Kind == GameActionKind.QueueVillager &&
+            task.State is PendingTaskState.Issued or PendingTaskState.Accepted) ?? 0;
+        return cap - current - queuedVillagers;
+    }
 
     /// <summary>
     /// 成本檢查。OCR 讀不到資源時一律 fail closed——寧可不動作，也不要在資訊不足時送出輸入。

@@ -1,4 +1,5 @@
 using AgePilot.Core.History;
+using AgePilot.Core.Automation;
 
 namespace AgePilot.Core.Planning;
 
@@ -18,6 +19,7 @@ public sealed class StrategyEngine : IDisposable
     private PopulationPressure? _lastPopulationPressure;
     private MapArchetype _lastMap = MapArchetype.Unknown;
     private readonly Queue<PlanningEvent> _executionEvents = new();
+    private readonly Dictionary<string, PendingGameTask> _pendingTasks = [];
 
     public StrategyEngine(IStrategicPlanner planner, StrategyDirective? directive = null, bool ownsPlanner = true)
     {
@@ -101,7 +103,8 @@ public sealed class StrategyEngine : IDisposable
                 _pendingVisualLease = visualFactory?.Invoke(visualContext);
                 var context = new SituationContext(state, GameHistorySummarizer.Summarize(history, TimeSpan.FromSeconds(120), now),
                     map?.IsUsable == true ? map : null, _current, events, now,
-                    _pendingVisualLease?.Observation ?? visual, _directive, scope);
+                    _pendingVisualLease?.Observation ?? visual, _directive, scope,
+                    _pendingTasks.Values.OrderBy(task => task.IssuedAt).ToArray());
                 _pending = _planner.PlanAsync(context, cancellationToken);
             }
             catch
@@ -123,7 +126,14 @@ public sealed class StrategyEngine : IDisposable
     public void ReportExecutionEvent(PlanningEvent executionEvent)
     {
         _executionEvents.Enqueue(executionEvent);
-        if (executionEvent.Kind is not "visual_action_sent") Request(executionEvent.Scope);
+        if (executionEvent.Task is { } task)
+        {
+            if (task.State is PendingTaskState.Issued or PendingTaskState.Accepted)
+                _pendingTasks[task.TaskId] = task;
+            else
+                _pendingTasks.Remove(task.TaskId);
+        }
+        if (executionEvent.Kind is not "visual_action_issued") Request(executionEvent.Scope);
     }
 
     private GamePlan? Current(DateTimeOffset now)

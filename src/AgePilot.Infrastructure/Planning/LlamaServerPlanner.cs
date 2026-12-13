@@ -122,8 +122,8 @@ public sealed class LlamaServerPlanner : IStrategicPlanner, IPlannerRuntimeStatu
                     new { role = "user", content = userContent.ToArray() },
                 },
                 response_format = contract.IsCompact
-                    ? BuildCompactResponseFormat(effectiveScope, AllowedActions(context.State))
-                    : BuildResponseFormat(effectiveScope, AllowedActions(context.State)),
+                    ? BuildCompactResponseFormat(effectiveScope, AllowedActions(context.State, context.PendingTasks))
+                    : BuildResponseFormat(effectiveScope, AllowedActions(context.State, context.PendingTasks)),
             };
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(request, JsonOptions);
             serializeClock.Stop();
@@ -411,7 +411,23 @@ public sealed class LlamaServerPlanner : IStrategicPlanner, IPlannerRuntimeStatu
             food = Value(context.State.Food), wood = Value(context.State.Wood), gold = Value(context.State.Gold), stone = Value(context.State.Stone),
             population = Value(context.State.Population), populationCap = Value(context.State.PopulationCap),
         },
-        allowedActions = AllowedActions(context.State).Select(kind => kind.ToString()).ToArray(),
+        allowedActions = AllowedActions(context.State, context.PendingTasks).Select(kind => kind.ToString()).ToArray(),
+        pendingTasks = context.PendingTasks?.Select(task => new
+        {
+            task.TaskId,
+            kind = task.Kind.ToString(),
+            state = task.State.ToString(),
+            task.IssuedAt,
+            task.Deadline,
+            task.Description,
+            task.ExpectedObservation,
+            task.Actor,
+            task.Target,
+        }).ToArray() ?? [],
+        recentlyAcceptedActions = context.RecentEvents
+            .Where(item => item.Kind == "visual_action_accepted")
+            .Select(item => new { item.At, item.Detail, taskId = item.Task?.TaskId, kind = item.Task?.Kind.ToString() })
+            .ToArray(),
         history = context.History,
         map = context.Map?.IsUsable == true ? context.Map : null,
         previousPlan = context.PreviousPlan is null ? null : new
@@ -481,7 +497,7 @@ public sealed class LlamaServerPlanner : IStrategicPlanner, IPlannerRuntimeStatu
     {
         var response = JsonSerializer.Deserialize<CompactGamePlanResponse>(content ?? "", JsonOptions)
             ?? throw new InvalidDataException("模型未回傳有效 Compact GamePlan JSON");
-        if (!AllowedActions(context.State).Contains(response.Action))
+        if (!AllowedActions(context.State, context.PendingTasks).Contains(response.Action))
             return new(null, $"Compact GamePlan 動作不在本輪 allowlist：{response.Action}");
         return CompactGamePlanAdapter.Adapt(response, context, scope, now);
     }
@@ -494,6 +510,8 @@ public sealed class LlamaServerPlanner : IStrategicPlanner, IPlannerRuntimeStatu
         if (dto.Action is null) throw new InvalidDataException("模型未回傳動作");
         if (dto.MinorDecision is null) throw new InvalidDataException("模型未回傳 Minor 判斷");
         var gameAction = new GameAction(dto.Action.Kind, dto.Action.Reason ?? "", Math.Max(1, dto.Action.Quantity));
+        if (!AllowedActions(context.State, context.PendingTasks).Contains(gameAction.Kind))
+            return new(null, $"GamePlan 動作不在本輪 allowlist：{gameAction.Kind}");
         var decision = new VisualPlayerDecision(dto.Assessment, dto.Goal, dto.Reason, gameAction,
             dto.ExpectedResult, dto.RecheckAfterMs, dto.Confidence);
         var (major, medium, minor) = AssembleDecisions(
@@ -620,7 +638,7 @@ public sealed class LlamaServerPlanner : IStrategicPlanner, IPlannerRuntimeStatu
 
 expectedResult 必須且只能描述這個動作在數秒內就能從 HUD 數值驗證的直接後果，例如「食物減少 50」「時代欄位改變」。不可以寫「升上城堡時代」「人口增加 10」這種需要數十秒到數分鐘、跨多個動作才會發生的策略結果——系統是用 HUD 數值變化來確認動作是否被遊戲接受的。
 
-前一動作的結果由系統依 OCR 自行判定，不會問你，你也不需要回報。visual.imageOrder 是本輪實際附帶的影像：battlefield 是純世界視野，minimap 是右下小地圖，command_panel 是條件式左下指令面板；legacy preset 可能改以 panorama 表示完整遊戲畫面。沒有列出的影像代表本輪未提供，不得假裝看見。只管理村民、採集、經濟建築、經濟科技與升時代；禁止軍事與戰鬥。若不確定或畫面矛盾，選 Observe 或 Wait。你只能選 context.allowedActions 與 JSON schema 同時允許的動作。所有文字欄位都要精簡，assessment 不超過 300 字。不要輸出 Markdown，嚴格依 JSON schema 回覆。
+context.pendingTasks 是已被遊戲接受、仍在背景進行的工作；它們不會阻塞本輪決策。不要重複派發相同建造目標，但可以處理其他村民、建築或生產工作。context.recentlyAcceptedActions 是剛獲接受的命令，不代表世界結果已完成。前一動作的最終結果由系統依 OCR 自行判定，不會問你，你也不需要回報。visual.imageOrder 是本輪實際附帶的影像：battlefield 是純世界視野，minimap 是右下小地圖，command_panel 是條件式左下指令面板；legacy preset 可能改以 panorama 表示完整遊戲畫面。沒有列出的影像代表本輪未提供，不得假裝看見。只管理村民、採集、經濟建築、經濟科技與升時代；禁止軍事與戰鬥。若不確定或畫面矛盾，選 Observe 或 Wait。你只能選 context.allowedActions 與 JSON schema 同時允許的動作。所有文字欄位都要精簡，assessment 不超過 300 字。不要輸出 Markdown，嚴格依 JSON schema 回覆。
 """;
 
     private const string CompactSystemPrompt = """
@@ -629,7 +647,7 @@ expectedResult 必須且只能描述這個動作在數秒內就能從 HUD 數值
 
 context.outputFields 是本輪可更新的層級；未列出的父層會由系統沿用。若 frozen parent 已失效，raise 設為需要重建的更高層；否則 raise=None。Major 表示長期發展階段，Medium 表示達成方法，Minor 表示當下小目標。
 
-每輪只從 context.allowedActions 選一個 action。人口剩餘空間不超過 2 且木材足夠時選 BuildHouse；否則食物足夠且人口安全時選 QueueVillager。關鍵 OCR 不可用或矛盾時只能 Observe 或 Wait。未開放、資源不足或不在 allowlist 的動作不得選擇。
+每輪只從 context.allowedActions 選一個 action。context.pendingTasks 是已接受但仍在背景進行的工作，不會阻塞本輪；不要重複建造同一目標，應選另一個現在可下達的原子命令。人口剩餘空間不超過 2 且木材足夠時選 BuildHouse；否則食物足夠且人口安全時選 QueueVillager。關鍵 OCR 不可用或矛盾時只能 Observe 或 Wait。未開放、資源不足或不在 allowlist 的動作不得選擇。
 
 reason、minor、medium、major 必須選最貼近 context 的 schema enum。recheckMs 介於 250 與 30000；對 Observe/Wait 表示重新觀察等待時間，其他動作仍填安全的短期重查時間。不要輸出 Markdown 或 schema 以外欄位。
 """;
@@ -767,15 +785,18 @@ reason、minor、medium、major 必須選最貼近 context 的 schema enum。rec
         ["enum"] = Enum.GetNames<T>(),
     };
 
-    public static IReadOnlyList<GameActionKind> AllowedActions(GameState state)
+    public static IReadOnlyList<GameActionKind> AllowedActions(
+        GameState state, IReadOnlyList<PendingGameTask>? pendingTasks = null)
     {
         var allowed = new List<GameActionKind> { GameActionKind.Observe, GameActionKind.Wait };
         if (state.Population?.IsUsable != true || state.PopulationCap?.IsUsable != true) return allowed;
 
-        var remaining = state.PopulationCap.Value.GetValueOrDefault() - state.Population.Value.GetValueOrDefault();
+        var remaining = GameActionRegistry.ProjectedPopulationSpace(state, pendingTasks);
         if (remaining <= 2)
         {
-            if (state.Wood?.IsUsable == true && state.Wood.Value.GetValueOrDefault() >= 25)
+            var housePending = pendingTasks?.Any(task => task.Kind == GameActionKind.BuildHouse &&
+                task.State is PendingTaskState.Issued or PendingTaskState.Accepted) == true;
+            if (!housePending && state.Wood?.IsUsable == true && state.Wood.Value.GetValueOrDefault() >= 25)
                 allowed.Add(GameActionKind.BuildHouse);
             return allowed;
         }

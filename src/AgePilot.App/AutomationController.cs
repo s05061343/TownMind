@@ -25,7 +25,9 @@ internal sealed class AutomationController
     private readonly string? _bindingsError;
     private readonly HashSet<string> _sentPlans = [];
     private readonly Queue<DateTimeOffset> _recentActions = [];
-    private PendingAction? _pending;
+    private AwaitingAcceptance? _awaitingAcceptance;
+    private readonly List<TrackedTask> _pendingTasks = [];
+    private readonly Queue<PlanningEvent> _planningEvents = [];
     private int _consecutiveFailures;
     private DateTimeOffset _lastActionAt = DateTimeOffset.MinValue;
     private string? _lastFailedPlanId;
@@ -34,6 +36,7 @@ internal sealed class AutomationController
     private Task<(bool Sent, string Status)>? _executionTask;
     private ExecutionAttempt? _executionAttempt;
     private CancellationTokenSource _executionCancellation = new();
+    private int? _lastReliablePopulation;
 
     public AutomationController(AppSettings settings, MouseCapabilitySession mouseCapability,
         LocalJsonLineLogger? logger = null)
@@ -57,9 +60,8 @@ internal sealed class AutomationController
     }
 
     public bool IsEnabled { get; private set; }
-    public bool HasPendingAction => _pending is not null;
+    public bool HasPendingAction => _awaitingAcceptance is not null || _pendingTasks.Count > 0;
     public string LastStatus { get; private set; } = "預演模式，不送出輸入";
-    public PlanningEvent? LastPlanningEvent { get; private set; }
 
     public bool Enable(bool requireDashboardPermission = true)
     {
@@ -81,7 +83,8 @@ internal sealed class AutomationController
             return RefuseEnable(keyboardReason, "game_keyboard");
         _executionCancellation.Dispose();
         _executionCancellation = new CancellationTokenSource();
-        IsEnabled = true; _consecutiveFailures = 0; _pending = null;
+        IsEnabled = true; _consecutiveFailures = 0; _awaitingAcceptance = null; _pendingTasks.Clear();
+        _lastReliablePopulation = null;
         LastStatus = "已啟用，等待 LLM 選擇動作";
         _logger?.Write("automation.enabled", new { source = "Qwen3-VL", bindings = _bindings.Id });
         return true;
@@ -109,7 +112,16 @@ internal sealed class AutomationController
     public void Disable(string reason = "自動操作已停止")
     {
         _executionCancellation.Cancel();
-        IsEnabled = false; _pending = null; LastStatus = reason;
+        var now = DateTimeOffset.UtcNow;
+        if (_awaitingAcceptance?.Task is { } issued)
+            EnqueueEvent(new("visual_action_failed", $"自動操作停止：{issued.Description}", now,
+                PlanUpdateScope.Minor, _awaitingAcceptance.NodeId, PreviousActionResult.Failed,
+                issued with { State = PendingTaskState.Failed }));
+        foreach (var tracked in _pendingTasks)
+            EnqueueEvent(new("visual_action_failed", $"停止追蹤：{tracked.Snapshot.Description}", now,
+                PlanUpdateScope.Minor, tracked.NodeId, PreviousActionResult.Failed,
+                tracked.Snapshot with { State = PendingTaskState.Failed }));
+        IsEnabled = false; _awaitingAcceptance = null; _pendingTasks.Clear(); LastStatus = reason;
         _logger?.Write("automation.disabled", new { reason });
     }
 
@@ -140,10 +152,14 @@ internal sealed class AutomationController
         if (update.Lifecycle != GameLifecycleState.GameActive)
         { LastStatus = "已啟用；等待穩定的 Active 遊戲畫面"; return; }
 
+        // 已接受工作的最終結果在背景核對，不再占用 dispatch slot。
+        var populationIncrease = ObservePopulationIncrease(update.State);
+        ReconcilePendingTasks(update, now, populationIncrease);
+
         if (_executionTask is not null) { HandleExecutionCompletion(update, now); return; }
 
-        // pending 的驗證不依賴新計畫：OCR 每 tick 都在更新，動作結果隨時可能確認。
-        if (_pending is not null) { HandlePending(update, plan, now); return; }
+        // 只在短期「命令是否被遊戲接受」窗口內序列化輸入；Accepted 後立即釋放。
+        if (_awaitingAcceptance is not null) { HandleAcceptance(update, now); return; }
 
         if (decision is null || plan is null)
         { LastStatus = update.LlmStatus?.Phase == PlannerRuntimePhase.Planning ? "已啟用；LLM 規劃中" : "已啟用；等待 LLM 決策"; return; }
@@ -170,12 +186,13 @@ internal sealed class AutomationController
             _logger?.Write("automation.waiting", new { plan.PlanId, kind = decision.Action.Kind.ToString(),
                 decision.Reason, decision.Assessment });
             var waitDelay = TimeSpan.FromMilliseconds(Math.Clamp(decision.RecheckAfterMs, 250, 30000));
-            _pending = new(Describe(decision.Action), plan.PlanId, null, null, now + waitDelay, now + waitDelay);
+            _awaitingAcceptance = new(Describe(decision.Action), plan.PlanId, null, null,
+                now + waitDelay, now + waitDelay, plan.MinorDecision?.NodeId, null, null);
             return;
         }
 
         if (!GameActionRegistry.TryResolve(decision.Action.Kind, _bindings, update.State, update.State?.Age,
-                out var procedure, out var blockedReason, _housePlacementIndex))
+                out var procedure, out var blockedReason, _housePlacementIndex, PendingSnapshots()))
         { FailOnce(plan.PlanId, blockedReason, now, plan.MinorDecision?.NodeId); return; }
 
         if (procedure.Steps.Any(step => step.Kind == ProcedureStepKind.GameKey) && !KeyboardReady(out var keyboardReason))
@@ -206,91 +223,173 @@ internal sealed class AutomationController
         if (!result.sent) { FailOnce(attempt.PlanId, result.inputStatus, now, attempt.NodeId); return; }
 
         _sentPlans.Add(attempt.PlanId); _recentActions.Enqueue(now); _lastActionAt = now; _consecutiveFailures = 0;
+        var acceptanceDeadline = now + attempt.Procedure.Timeout;
+        var completionWindow = attempt.Procedure.CompletionTimeout ?? attempt.Procedure.Timeout;
+        var queuePosition = attempt.Procedure.Kind == GameActionKind.QueueVillager
+            ? _pendingTasks.Count(task => task.Snapshot.Kind == GameActionKind.QueueVillager) + 1
+            : 1;
+        var completionDeadline = now + TimeSpan.FromTicks(completionWindow.Ticks * queuePosition);
         var baseline = new ActionOutcomeBaseline(attempt.Procedure.Kind, attempt.Procedure.Post, attempt.Baseline,
-            attempt.StartedAt, attempt.StartedAt + attempt.Procedure.Timeout);
-        _pending = new(attempt.Procedure.Description, attempt.PlanId, attempt.ActionId, baseline,
-            attempt.StartedAt, attempt.StartedAt + attempt.Procedure.Timeout);
-        LastStatus = $"已執行：{attempt.Procedure.Description}；等待 HUD 數值確認";
-        LastPlanningEvent = new("visual_action_sent", $"{attempt.Procedure.Description}；預期：{attempt.ExpectedResult}", now,
-            PlanUpdateScope.Minor, attempt.NodeId);
+            now, acceptanceDeadline);
+        var taskSnapshot = new PendingGameTask(attempt.ActionId, attempt.Procedure.Kind, PendingTaskState.Issued,
+            now, completionDeadline, attempt.Procedure.Description, CompletionDescription(attempt.Procedure.Kind),
+            ActorDescription(attempt.Procedure.Kind));
+        _awaitingAcceptance = new(attempt.Procedure.Description, attempt.PlanId, attempt.ActionId, baseline,
+            now, acceptanceDeadline, attempt.NodeId, taskSnapshot, attempt.Procedure);
+        LastStatus = $"已送出：{attempt.Procedure.Description}；確認遊戲是否接受";
+        EnqueueEvent(new("visual_action_issued", $"{attempt.Procedure.Description}；預期：{attempt.ExpectedResult}", now,
+            PlanUpdateScope.Minor, attempt.NodeId, PreviousActionResult.NotApplicable, taskSnapshot));
         _logger?.Write("automation.sent", new { attempt.PlanId, kind = attempt.Procedure.Kind.ToString(),
-            attempt.Procedure.Description, inputStatus = result.inputStatus, postcondition = attempt.Procedure.Post.Kind.ToString(),
+            attempt.Procedure.Description, inputStatus = result.inputStatus,
+            dispatchPolicy = attempt.Procedure.DispatchPolicy.ToString(),
+            acceptancePostcondition = attempt.Procedure.Post.Kind.ToString(),
+            completionPostcondition = attempt.Procedure.CompletionPost?.Kind.ToString(),
             resource = attempt.Procedure.Post.Resource?.ToString(), attempt.Procedure.Post.Amount, attempt.ExpectedResult });
     }
 
-    private void HandlePending(LiveCoachUpdate update, GamePlan? plan, DateTimeOffset now)
+    private void HandleAcceptance(LiveCoachUpdate update, DateTimeOffset now)
     {
-        var pending = _pending!;
-        var nodeId = plan?.MinorDecision?.NodeId;
+        var pending = _awaitingAcceptance!;
 
         // Observe／Wait 沒有遊戲側後果，等待時間到就重新觀察。
         if (pending.Baseline is null)
         {
             if (now < pending.NotBefore) { LastStatus = $"等待中：{pending.Description}"; return; }
-            LastPlanningEvent = new("visual_wait_elapsed", $"重新觀察：{pending.Description}", now, PlanUpdateScope.Minor, nodeId);
+            EnqueueEvent(new("visual_wait_elapsed", $"重新觀察：{pending.Description}", now,
+                PlanUpdateScope.Minor, pending.NodeId));
             LastStatus = $"等待完成，重新觀察：{pending.Description}";
-            _pending = null;
+            _awaitingAcceptance = null;
             return;
-        }
-
-        if (pending.Baseline.Kind == GameActionKind.BuildHouse && !pending.FoundationConfirmed)
-        {
-            var beforeWood = pending.Baseline.State.Wood;
-            var afterWood = update.State?.Wood;
-            if (beforeWood?.IsUsable == true && afterWood?.IsUsable == true &&
-                beforeWood.Value.GetValueOrDefault() - afterWood.Value.GetValueOrDefault() >= 13)
-            {
-                pending = pending with { FoundationConfirmed = true };
-                _pending = pending;
-                LastStatus = "房屋地基已確認；等待人口上限增加";
-            }
-            else if (now - pending.Baseline.StartedAt >= TimeSpan.FromSeconds(2))
-            {
-                _housePlacementIndex++;
-                FailOnce(pending.PlanId, "房屋落點後兩秒內未觀察到木材扣除", now, nodeId);
-                _pending = null;
-                return;
-            }
-            else
-            {
-                LastStatus = "等待確認房屋地基";
-                return;
-            }
         }
 
         var result = ActionOutcomeVerifier.Evaluate(pending.Baseline, update.State, history: null, now, out var status);
         switch (result)
         {
             case PreviousActionResult.Confirmed:
-                _logger?.Write("automation.confirmed", new { planId = pending.PlanId, pending.Description, status });
-                LastPlanningEvent = new("visual_action_confirmed", status, now, PlanUpdateScope.Minor, nodeId,
-                    PreviousActionResult.Confirmed);
-                LastStatus = $"已確認：{pending.Description}（{status}）";
-                _pending = null;
+                var accepted = pending.Task! with { State = PendingTaskState.Accepted };
+                if (pending.Procedure?.CompletionPost is { } completionPost)
+                {
+                    var completionBaseline = new ActionOutcomeBaseline(pending.Baseline.Kind, completionPost,
+                        pending.Baseline.State, now, accepted.Deadline);
+                    _pendingTasks.Add(new(accepted, completionBaseline, pending.PlanId, pending.NodeId));
+                }
+                EnqueueEvent(new("visual_action_accepted", $"{pending.Description}：{status}", now,
+                    PlanUpdateScope.Minor, pending.NodeId, PreviousActionResult.Confirmed, accepted));
+                _logger?.Write("automation.accepted", new { planId = pending.PlanId, pending.Description, status,
+                    taskId = accepted.TaskId, accepted.Deadline });
+                LastStatus = $"命令已接受：{pending.Description}；scheduler 已釋放";
+                _awaitingAcceptance = null;
                 _consecutiveFailures = 0;
                 return;
 
             case PreviousActionResult.Failed:
-                if (pending.Baseline?.Kind == GameActionKind.BuildHouse) _housePlacementIndex++;
-                FailOnce(pending.PlanId, $"{pending.Description}：{status}", now, nodeId);
-                _pending = null;
+                if (pending.Baseline.Kind == GameActionKind.BuildHouse) _housePlacementIndex++;
+                var failed = pending.Task! with { State = PendingTaskState.Failed };
+                _awaitingAcceptance = null;
+                FailOnce(pending.PlanId, $"{pending.Description}：{status}", now, pending.NodeId, failed);
                 return;
 
             default:
-                LastStatus = $"等待確認：{pending.Description}（{status}）";
+                LastStatus = $"等待命令接受：{pending.Description}（{status}）";
                 return;
         }
     }
 
-    public PlanningEvent? ConsumePlanningEvent()
-    { var result = LastPlanningEvent; LastPlanningEvent = null; return result; }
+    /// <summary>
+    /// Accepted 工作只在這裡背景推進到 ObservedCompleted／Failed；本方法不占用 dispatch slot。
+    /// 多筆 QueueVillager 以人口增量依序結案，避免同一次出生錯誤完成整條 queue。
+    /// </summary>
+    private void ReconcilePendingTasks(LiveCoachUpdate update, DateTimeOffset now, int populationIncrease)
+    {
+        var remainingBirths = populationIncrease;
+        foreach (var tracked in _pendingTasks.OrderBy(task => task.Snapshot.IssuedAt).ToArray())
+        {
+            if (tracked.Snapshot.Kind == GameActionKind.QueueVillager)
+            {
+                if (remainingBirths > 0)
+                {
+                    remainingBirths--;
+                    CompleteTask(tracked, now, "觀察到新村民出生");
+                }
+                else if (now >= tracked.Snapshot.Deadline)
+                {
+                    FailTask(tracked, now, "期限內未觀察到村民出生");
+                }
+                continue;
+            }
 
-    private void FailOnce(string planId, string reason, DateTimeOffset now, string? nodeId)
+            var result = ActionOutcomeVerifier.Evaluate(tracked.CompletionBaseline, update.State, history: null,
+                now, out var status);
+            if (result == PreviousActionResult.Confirmed) CompleteTask(tracked, now, status);
+            else if (result == PreviousActionResult.Failed) FailTask(tracked, now, status);
+        }
+    }
+
+    private void CompleteTask(TrackedTask tracked, DateTimeOffset now, string status)
+    {
+        _pendingTasks.Remove(tracked);
+        var completed = tracked.Snapshot with { State = PendingTaskState.ObservedCompleted };
+        EnqueueEvent(new("visual_action_completed", $"{tracked.Snapshot.Description}：{status}", now,
+            PlanUpdateScope.Minor, tracked.NodeId, PreviousActionResult.Confirmed, completed));
+        _logger?.Write("automation.completed", new { tracked.PlanId, taskId = completed.TaskId,
+            kind = completed.Kind.ToString(), status });
+    }
+
+    private void FailTask(TrackedTask tracked, DateTimeOffset now, string status)
+    {
+        _pendingTasks.Remove(tracked);
+        if (tracked.Snapshot.Kind == GameActionKind.BuildHouse) _housePlacementIndex++;
+        var failed = tracked.Snapshot with { State = PendingTaskState.Failed };
+        EnqueueEvent(new("visual_action_failed", $"{tracked.Snapshot.Description}：{status}", now,
+            PlanUpdateScope.Minor, tracked.NodeId, PreviousActionResult.Failed, failed));
+        _logger?.Write("automation.task_failed", new { tracked.PlanId, taskId = failed.TaskId,
+            kind = failed.Kind.ToString(), status });
+    }
+
+    private int ObservePopulationIncrease(GameState? state)
+    {
+        if (state?.Population?.IsUsable != true) return 0;
+        var current = state.Population.Value.GetValueOrDefault();
+        var increase = _lastReliablePopulation is { } previous ? Math.Max(0, current - previous) : 0;
+        _lastReliablePopulation = current;
+        return increase;
+    }
+
+    private PendingGameTask[] PendingSnapshots()
+    {
+        var tasks = _pendingTasks.Select(task => task.Snapshot).ToList();
+        if (_awaitingAcceptance?.Task is { } issued) tasks.Add(issued);
+        return tasks.ToArray();
+    }
+
+    private void EnqueueEvent(PlanningEvent planningEvent) => _planningEvents.Enqueue(planningEvent);
+
+    private static string CompletionDescription(GameActionKind kind) => kind switch
+    {
+        GameActionKind.QueueVillager => "新村民出生",
+        GameActionKind.BuildHouse => "房屋完成且人口上限增加",
+        GameActionKind.AdvanceAge => "時代推進完成",
+        _ => "註冊表 completion postcondition 成立",
+    };
+
+    private static string? ActorDescription(GameActionKind kind) => kind switch
+    {
+        GameActionKind.QueueVillager or GameActionKind.AdvanceAge => "TownCenter（由已驗證快捷鍵選取，無穩定 entity id）",
+        GameActionKind.BuildHouse => "IdleVillager（由已驗證快捷鍵選取，無穩定 entity id）",
+        _ => null,
+    };
+
+    public PlanningEvent? ConsumePlanningEvent()
+        => _planningEvents.TryDequeue(out var result) ? result : null;
+
+    private void FailOnce(string planId, string reason, DateTimeOffset now, string? nodeId,
+        PendingGameTask? task = null)
     {
         if (_lastFailedPlanId == planId) return;
         _lastFailedPlanId = planId; _consecutiveFailures++;
         LastStatus = $"已阻擋：{reason}（{_consecutiveFailures}/3）";
-        LastPlanningEvent = new("visual_action_blocked", reason, now, PlanUpdateScope.Minor, nodeId, PreviousActionResult.Failed);
+        EnqueueEvent(new("visual_action_blocked", reason, now, PlanUpdateScope.Minor, nodeId,
+            PreviousActionResult.Failed, task));
         _logger?.Write("automation.blocked", new { planId, reason, consecutiveFailures = _consecutiveFailures });
         if (_consecutiveFailures >= 3) Disable($"連續三次無法安全操作：{reason}");
     }
@@ -308,14 +407,19 @@ internal sealed class AutomationController
         _ => action.Kind.ToString(),
     };
 
-    private sealed record PendingAction(
+    private sealed record AwaitingAcceptance(
         string Description,
         string PlanId,
         string? ActionId,
         ActionOutcomeBaseline? Baseline,
         DateTimeOffset NotBefore,
         DateTimeOffset Deadline,
-        bool FoundationConfirmed = false);
+        string? NodeId,
+        PendingGameTask? Task,
+        GameActionProcedure? Procedure);
+
+    private sealed record TrackedTask(PendingGameTask Snapshot, ActionOutcomeBaseline CompletionBaseline,
+        string PlanId, string? NodeId);
 
     private sealed record ExecutionAttempt(GameActionProcedure Procedure, string PlanId, string ActionId,
         GameState Baseline, string ExpectedResult, string? NodeId, DateTimeOffset StartedAt);

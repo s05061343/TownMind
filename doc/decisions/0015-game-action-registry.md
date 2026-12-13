@@ -4,6 +4,22 @@
 
 Accepted — 2026-08-13
 
+**Amended by [ADR 0021](0021-rts-decision-authority.md) — 2026-08-16。**
+
+### ADR 0021 修訂邊界
+
+被取代的條款：
+
+- 第「具名動作註冊表」節中「LLM 是唯一決定現在該做哪件事的來源」。
+- 「LLM 未選擇時不會自行發動動作」若被解讀為禁止 StrategyPolicy 明確授權的 Runtime Maintenance。
+
+仍有效的條款：
+
+- 具名動作 Registry、封閉 action／參數與 `AllowedActions`。
+- LLM 不輸出座標；Registry procedure 只負責「怎麼做」。
+- 程式化結果驗證、使用者授權、安全 Gate、快捷鍵驗證與 fail-closed resolution。
+- Registry 本身仍無策略決策權；受 Policy 約束的 Runtime Manager 產生 maintenance candidate，Registry 不自行選擇策略或 action。
+
 取代 ADR 0009 中「模型直接選擇通用原子工具」與「不得重新啟用語意動作轉譯」的部分。
 修訂 ADR 0010 的純滑鼠限制。
 移除 ADR 0014 的座標網格疊圖。

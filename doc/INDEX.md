@@ -12,6 +12,7 @@
 | [business/public-alpha-release.md](business/public-alpha-release.md) | Public Alpha 軟體交付、產物與人工 Gate | 發佈前驗收、封裝與剩餘實機證據 |
 | [business/verification-2026-08-09.md](business/verification-2026-08-09.md) | 自動測試、Vision／Replay 數據與未通過項目 | 評估 Gate 證據或比較效能回歸時 |
 | [business/policy-review-2026-08-09.md](business/policy-review-2026-08-09.md) | 官方政策來源、非侵入式技術邊界與發佈限制 | 公開發佈、功能邊界或政策複查時 |
+| [architecture/rts-runtime-architecture-proposal-v2.md](architecture/rts-runtime-architecture-proposal-v2.md) | RTS Runtime Architecture Proposal v2；Decision Authority、Observation、Dispatch Safety、Camera／Actor／Grounding Gate 與 RTS-A～RTS-I 候選路線 | 規劃 RTS Runtime 時；本文件是 Draft Proposal，不是 Accepted 實作基準 |
 | [decisions/0001-normalized-roi.md](decisions/0001-normalized-roi.md) | 標準化 ROI 與 Anchor 校正的架構決策 | 修改 HUD 定位或解析度支援時 |
 | [decisions/0002-local-paddleocr.md](decisions/0002-local-paddleocr.md) | 本機 PaddleOCR runtime、模型與替換邊界 | OCR 引擎、套件或部署工作 |
 | [decisions/0003-sqlite-session-persistence.md](decisions/0003-sqlite-session-persistence.md) | Session、Snapshot、Recommendation event 與隱私邊界 | 歷史資料、報告或 DB schema 工作 |
@@ -26,10 +27,12 @@
 | [decisions/0012-window-capture-and-foreground-focus.md](decisions/0012-window-capture-and-foreground-focus.md) | PrintWindow 視窗截圖與送出滑鼠前的前景恢復邏輯 | 修改截圖後端、Overlay 視窗樣式或滑鼠前景檢查時 |
 | [decisions/0013-scoped-decision-schema-and-legacy-cleanup.md](decisions/0013-scoped-decision-schema-and-legacy-cleanup.md) | 依範圍限定的階層決策 schema、凍結父層邊界改由結構強制、清除舊版扁平計畫殘留 | 修改 LLM 規劃 schema／prompt、`GamePlan` 結構或視覺輸入圖片時 |
 | [decisions/0014-panorama-coordinate-grid-and-notapplicable-fix.md](decisions/0014-panorama-coordinate-grid-and-notapplicable-fix.md) | 全景圖／小地圖座標網格輔助、`PreviousActionResult.NotApplicable` fail-closed 處理（已由 ADR 0015 取代） | 追溯座標網格與 NotApplicable 處理的歷史決策時 |
-| [decisions/0015-game-action-registry.md](decisions/0015-game-action-registry.md) | 具名遊戲動作註冊表、程式化結果驗證、放寬遊戲快捷鍵；取代 ADR 0009 原子工具並修訂 ADR 0010 | 修改動作詞彙、LLM 輸出 schema、輸入後端或動作確認機制時 |
+| [decisions/0015-game-action-registry.md](decisions/0015-game-action-registry.md) | 具名遊戲動作註冊表、程式化結果驗證、放寬遊戲快捷鍵；action 唯一決策權已由 ADR 0021 修訂 | 修改動作詞彙、Registry、輸入後端或動作確認機制時；決策權另讀 ADR 0021 |
 | [decisions/0017-ocr-retry-and-no-frame-persistence.md](decisions/0017-ocr-retry-and-no-frame-persistence.md) | OCR 失敗重試、人口成對確認、不保存遊戲畫面與人口 Gate | 修改 OCR 快取、人口觀測、房屋決策或本機資料保存時 |
 | [decisions/0018-event-driven-vlm-image-pipeline.md](decisions/0018-event-driven-vlm-image-pipeline.md) | VLM lazy encoding、battlefield crop、條件式 panel、immutable preset 與 Promotion Gate | 修改 VLM 圖片組成、token budget、panel hash、telemetry 或 A/B benchmark 時 |
-| [decisions/0019-compact-gameplan-v2.md](decisions/0019-compact-gameplan-v2.md) | Compact GamePlan v2、scope token budget、deterministic presentation adapter 與 contract A/B Gate | 修改 LLM 輸出 contract、GamePlan schema、formatter、completion cap 或 contract promotion 時 |
+| [decisions/0019-compact-gameplan-v2.md](decisions/0019-compact-gameplan-v2.md) | Compact GamePlan v2、scope token budget、deterministic presentation adapter 與 contract A/B Gate；action 唯一性已由 ADR 0021 修訂 | 修改 LLM contract／formatter／promotion 時；Immediate Action 語意另讀 ADR 0021 |
+| [decisions/0020-nonblocking-rts-task-ledger.md](decisions/0020-nonblocking-rts-task-ledger.md) | RTS 原子命令的 Issued／Accepted／ObservedCompleted、非阻塞 task ledger 與持續重新規劃 | 修改 automation dispatch、pending task、動作完成語意、planner pending context 或生產佇列時 |
+| [decisions/0021-rts-decision-authority.md](decisions/0021-rts-decision-authority.md) | LLM Strategy／Policy、受授權 Runtime Maintenance、transitional Immediate Action 的權責、優先級、取消規則與使用者授權交集；修訂 ADR 0015／0019 | 修改 StrategyPolicy、Runtime candidate、CompactGamePlan.action、action arbitration 或 autonomous maintenance 時 |
 | [guides/running-phase0.md](guides/running-phase0.md) | 建置、參考圖 OCR、即時單幀掃描與已知限制 | 執行或驗證目前程式時 |
 | [brand/branding.md](brand/branding.md) | 老鷹徽章、色彩、使用規則與資產重建方式 | 修改 UI、封裝、網站或發佈素材時 |
 

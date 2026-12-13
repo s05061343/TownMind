@@ -87,7 +87,7 @@ public partial class OverlayWindow : Window
     {
         CoachUpdated?.Invoke(this, update);
         _automation.Handle(update, DateTimeOffset.UtcNow);
-        if (_automation.ConsumePlanningEvent() is { } executionEvent) _coach.ReportExecutionEvent(executionEvent);
+        while (_automation.ConsumePlanningEvent() is { } executionEvent) _coach.ReportExecutionEvent(executionEvent);
         UpdatePlanningUi(update.LlmStatus);
         WorldStateText.Text = update.Map?.IsUsable == true
             ? $"小地圖：{update.Map.Archetype} · {update.Map.Confidence:P0}"

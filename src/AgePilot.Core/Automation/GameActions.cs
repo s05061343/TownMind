@@ -38,6 +38,26 @@ public enum PostconditionKind
     GatherRateIncrease,
 }
 
+/// <summary>
+/// 原子輸入程序何時把控制權還給 scheduler。遊戲世界中的長時間結果不得成為 dispatch barrier。
+/// </summary>
+public enum ActionDispatchPolicy
+{
+    /// <summary>遊戲已接受命令後立即返回；最終結果由 task ledger 背景觀察。</summary>
+    ReturnAfterCommandAccepted,
+
+    /// <summary>Observe／Wait 等沒有遊戲命令的動作，僅等待指定的重新觀察時間。</summary>
+    WaitForRecheck,
+}
+
+public enum PendingTaskState
+{
+    Issued,
+    Accepted,
+    ObservedCompleted,
+    Failed,
+}
+
 /// <summary>postcondition 要觀察的資源。</summary>
 public enum TrackedResource { Food, Wood, Gold, Stone }
 
@@ -54,6 +74,20 @@ public sealed record Postcondition(
 /// 專案目前沒有任何靜態成本來源，因此 Phase 1 暫用常數。這是已知缺口，不具備文明合法性檢查。
 /// </summary>
 public sealed record ResourceCost(TrackedResource Resource, int Amount);
+
+/// <summary>
+/// 提供給 planner 的非阻塞工作快照。Accepted 工作仍在遊戲世界中進行，但不佔用 scheduler。
+/// </summary>
+public sealed record PendingGameTask(
+    string TaskId,
+    GameActionKind Kind,
+    PendingTaskState State,
+    DateTimeOffset IssuedAt,
+    DateTimeOffset Deadline,
+    string Description,
+    string ExpectedObservation,
+    string? Actor = null,
+    string? Target = null);
 
 /// <summary>模型單輪輸出的動作決定。</summary>
 public sealed record GameAction(

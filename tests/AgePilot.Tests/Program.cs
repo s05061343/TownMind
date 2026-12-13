@@ -25,6 +25,9 @@ var tests = new (string Name, Action Run)[]
     ("Population-dependent actions fail closed", PopulationDependentActionsFailClosed),
     ("House pressure blocks villagers and allows houses", HousePressureSelectsHouse),
     ("Planner schema exposes only state-safe actions", PlannerSchemaUsesSafeActions),
+    ("Registry separates command acceptance from world completion", RegistrySeparatesAcceptanceFromCompletion),
+    ("Pending ledger prevents duplicate work and projects population", PendingLedgerShapesAllowedActions),
+    ("Accepted commands trigger continuous replanning with pending context", AcceptedCommandTriggersReplanning),
     ("GamePlan contracts are versioned with scoped budgets", GamePlanContractsAreVersioned),
     ("Compact schema emits only the allowed decision scopes", CompactSchemaFollowsScope),
     ("Compact adapter preserves execution semantics deterministically", CompactAdapterIsDeterministic),
@@ -224,6 +227,61 @@ static void LegacyLiveTraceSettingIsRemovedOnLoad()
     {
         if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
     }
+}
+
+static void RegistrySeparatesAcceptanceFromCompletion()
+{
+    Equal(true, GameActionRegistry.TryResolve(GameActionKind.QueueVillager, Bindings(), State(10, 20), GameAge.Dark,
+        out var villager, out _));
+    Equal(ActionDispatchPolicy.ReturnAfterCommandAccepted, villager.DispatchPolicy);
+    Equal(PostconditionKind.ResourceSpent, villager.Post.Kind);
+    Equal(PostconditionKind.PopulationIncrease, villager.CompletionPost?.Kind);
+
+    Equal(true, GameActionRegistry.TryResolve(GameActionKind.BuildHouse, Bindings(), State(18, 20), GameAge.Dark,
+        out var house, out _));
+    Equal(ActionDispatchPolicy.ReturnAfterCommandAccepted, house.DispatchPolicy);
+    Equal(PostconditionKind.ResourceSpent, house.Post.Kind);
+    Equal(PostconditionKind.PopulationCapIncrease, house.CompletionPost?.Kind);
+}
+
+static void PendingLedgerShapesAllowedActions()
+{
+    var now = DateTimeOffset.UnixEpoch;
+    var queued = new PendingGameTask("villager-1", GameActionKind.QueueVillager, PendingTaskState.Accepted,
+        now, now.AddSeconds(45), "生產村民", "新村民出生");
+    EqualSequence([GameActionKind.Observe, GameActionKind.Wait, GameActionKind.BuildHouse],
+        LlamaServerPlanner.AllowedActions(State(17, 20), [queued]));
+
+    var house = new PendingGameTask("house-1", GameActionKind.BuildHouse, PendingTaskState.Accepted,
+        now, now.AddSeconds(90), "建造房屋", "人口上限增加");
+    EqualSequence([GameActionKind.Observe, GameActionKind.Wait],
+        LlamaServerPlanner.AllowedActions(State(17, 20), [queued, house]));
+    Equal(false, GameActionRegistry.TryResolve(GameActionKind.BuildHouse, Bindings(), State(17, 20), GameAge.Dark,
+        out _, out var reason, pendingTasks: [queued, house]));
+    Equal(true, reason.Contains("進行中", StringComparison.Ordinal));
+}
+
+static void AcceptedCommandTriggersReplanning()
+{
+    var planner = new RecordingPlanner(Plan);
+    using var engine = new StrategyEngine(planner);
+    var history = new GameHistory();
+    var now = DateTimeOffset.UnixEpoch;
+    var state = State(10, 20);
+    history.Add(state, now);
+    _ = engine.UpdateAsync(state, history, null, now, CancellationToken.None).Result;
+    _ = engine.UpdateAsync(state, history, null, now.AddMilliseconds(1), CancellationToken.None).Result;
+
+    var task = new PendingGameTask("villager-1", GameActionKind.QueueVillager, PendingTaskState.Accepted,
+        now.AddSeconds(1), now.AddSeconds(46), "生產村民", "新村民出生");
+    engine.ReportExecutionEvent(new PlanningEvent("visual_action_accepted", "生產村民命令已接受",
+        now.AddSeconds(1), PlanUpdateScope.Minor, Task: task));
+    _ = engine.UpdateAsync(state, history, null, now.AddSeconds(1), CancellationToken.None).Result;
+
+    Equal(2, planner.Contexts.Count);
+    Equal(PlanUpdateScope.Minor, planner.Contexts[1].AllowedUpdateScope);
+    Equal("villager-1", planner.Contexts[1].PendingTasks?.Single().TaskId);
+    Equal(true, planner.Contexts[1].RecentEvents.Any(item => item.Kind == "visual_action_accepted"));
 }
 
 static void GamePlanContractsAreVersioned()

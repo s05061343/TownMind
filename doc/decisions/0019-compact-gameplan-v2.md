@@ -4,6 +4,22 @@
 
 Accepted — 2026-08-16。`compact-v2` 已實作為候選 wire contract，但尚未通過 paired A/B Promotion Gate；正式預設仍為 `legacy-v1`。
 
+**Amended by [ADR 0021](0021-rts-decision-authority.md) — 2026-08-16。**
+
+### ADR 0021 修訂邊界
+
+被取代的條款：
+
+- 「LLM 仍是唯一選擇 action 與 intent 的決策者」中的 action 唯一性。
+- `CompactGamePlan.action` 可被直接視為下一個 actuator command 的任何解讀。
+
+仍有效的條款：
+
+- LLM 仍負責 Strategy／Intent／Policy／Constraints。
+- Compact v2 wire contract、封閉 enum、scope merge、token budget 與 Promotion Gate。
+- deterministic presentation adapter、schema／semantic validation 與所有 fail-closed 行為。
+- `CompactGamePlan.action` 暫定義為一次性、可過期、仍須經完整安全仲裁的 transitional Immediate Action candidate；本 ADR 不直接變更既有 wire contract。
+
 ## 背景
 
 單一 snapshot smoke 的 `legacy-v1` Major request 產生 527～572 completion tokens，llama.cpp `predicted_ms` 約 9.5～10.2 秒，佔約 95% E2E；`prompt_ms` 多為 0.3～0.5 秒。影像 token 下降未轉換成 E2E 改善，主瓶頸是模型輸出三層 DecisionNode 與重複自然語言。
