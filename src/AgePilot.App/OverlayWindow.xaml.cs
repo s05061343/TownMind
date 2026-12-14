@@ -32,6 +32,11 @@ public partial class OverlayWindow : Window
     private readonly CancellationTokenSource _cancellation = new();
     private readonly LiveCoachService _coach;
     private readonly AutomationController _automation;
+    private readonly CoPilotArbitrator _arbitrator;
+    private readonly HumanInputMonitor _humanInput;
+    private readonly UserAnchoredMinimapTargetProvider _resourceTargets;
+    private readonly ControlFrameWindow? _controlFrame;
+    private readonly StatusPillWindow? _statusPill;
     private readonly AppSettings _settings;
     private readonly LocalJsonLineLogger? _logger;
     private Task? _monitorTask;
@@ -47,13 +52,31 @@ public partial class OverlayWindow : Window
         MouseCapabilitySession mouseCapability,
         ISessionRepository? sessionRepository = null,
         LocalJsonLineLogger? logger = null,
-        LlamaServerPlanner? sharedPlanner = null)
+        LlamaServerPlanner? sharedPlanner = null,
+        UserAnchoredMinimapTargetProvider? resourceTargets = null)
     {
         InitializeComponent();
         _settings = settings;
         _logger = logger;
         _coach = new LiveCoachService(profilePath, settings, settings.ScanIntervalMilliseconds, sessionRepository, logger, sharedPlanner);
-        _automation = new AutomationController(settings, mouseCapability, logger);
+        _arbitrator = new CoPilotArbitrator(CoPilotArbitratorOptions.FromSettings(settings));
+        _resourceTargets = resourceTargets ?? new UserAnchoredMinimapTargetProvider(settings.ResourceAnchorsPath);
+        _controlFrame = settings.EnableControlFrameOverlay ? new ControlFrameWindow() : null;
+        _statusPill = settings.EnableStatusPillOverlay ? new StatusPillWindow(_arbitrator) : null;
+
+        // 把 ControlFrameWindow 的 120ms 預覽圈接進輸入層：沒有邊框視窗時維持控制器的
+        // 「純等待」節奏，有邊框時由實際的縮放圈取代。
+        var controlFrame = _controlFrame;
+        var previewDuration = settings.TargetPreviewDurationMs;
+        Func<int, int, CancellationToken, ValueTask>? previewClickAsync = controlFrame is null
+            ? null
+            : (screenX, screenY, cancellationToken) =>
+                new ValueTask(controlFrame.ShowTargetPreviewAsync(screenX, screenY, previewDuration, cancellationToken));
+
+        _automation = new AutomationController(settings, mouseCapability, _arbitrator, _resourceTargets,
+            captureFrameAsync: _coach.CaptureFrameAsync, previewClickAsync: previewClickAsync, logger: logger);
+        _humanInput = new HumanInputMonitor(_arbitrator, OnResourceAnchorHotKey);
+        _arbitrator.StateChanged += OnArbitratorStateChanged;
         Loaded += OnLoaded;
         SourceInitialized += OnSourceInitialized;
         Closed += OnClosed;
@@ -62,6 +85,32 @@ public partial class OverlayWindow : Window
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         _expandedHeight = Height;
+        if (_statusPill is not null)
+        {
+            _statusPill.StartRequested += OnPillStartRequested;
+            _statusPill.Show();
+            _statusPill.UpdateSnapshot(_arbitrator.Snapshot, _automation.LastStatus);
+        }
+        if (_controlFrame is not null)
+        {
+            _controlFrame.Show();
+            _controlFrame.SetState(_arbitrator.State);
+        }
+        UpdateCoPilotVisuals();
+        // 低階 Hook 安裝最多等待 5 秒，不可卡住 UI 執行緒。
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var started = _humanInput.Start(_settings);
+                _logger?.Write(started ? "input_monitor.started" : "input_monitor.unavailable",
+                    new { status = _humanInput.Status });
+            }
+            catch (Exception exception)
+            {
+                _logger?.WriteException("input_monitor.failed", exception);
+            }
+        });
         _monitorTask = Task.Run(async () =>
         {
             try
@@ -89,6 +138,7 @@ public partial class OverlayWindow : Window
         _automation.Handle(update, DateTimeOffset.UtcNow);
         while (_automation.ConsumePlanningEvent() is { } executionEvent) _coach.ReportExecutionEvent(executionEvent);
         UpdatePlanningUi(update.LlmStatus);
+        UpdateCoPilotVisuals();
         WorldStateText.Text = update.Map?.IsUsable == true
             ? $"小地圖：{update.Map.Archetype} · {update.Map.Confidence:P0}"
             : "小地圖：等待可靠地形";
@@ -153,6 +203,8 @@ public partial class OverlayWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         _windowHandle = new WindowInteropHelper(this).Handle;
+        if (!WindowCaptureExclusion.TryApply(_windowHandle))
+            _logger?.Write("overlay.capture_exclusion_failed", new { hwnd = _windowHandle });
         var source = HwndSource.FromHwnd(_windowHandle);
         source?.AddHook(WindowMessageHook);
         var style = GetWindowLongPtr(_windowHandle, ExtendedStyleIndex).ToInt64();
@@ -237,6 +289,42 @@ public partial class OverlayWindow : Window
         MilitaryStateText.Text = "發展建築／經濟科技：依 GamePlan；軍隊與戰鬥未啟用";
     }
 
+    /// <summary>
+    /// 仲裁器事件可能來自低階 Hook 執行緒：只做執行緒切換，實際 UI 更新一律在 Dispatcher 上。
+    /// 立即處理可讓 Yielded 的 120ms 淡出與 HardStopped 的隱藏不必等下一個掃描 Tick。
+    /// </summary>
+    private void OnArbitratorStateChanged(CoPilotArbitrationSnapshot snapshot)
+    {
+        try
+        {
+            if (Dispatcher.HasShutdownStarted) return;
+            _ = Dispatcher.BeginInvoke(new Action(UpdateCoPilotVisuals));
+        }
+        catch (InvalidOperationException)
+        {
+            // 視窗關閉過程中 Dispatcher 已停止接受工作，直接放棄這次視覺更新。
+        }
+    }
+
+    private void UpdateCoPilotVisuals()
+    {
+        if (Dispatcher.HasShutdownStarted) return;
+        var snapshot = _arbitrator.Snapshot;
+        _controlFrame?.TryAlignToGameWindow();
+        _controlFrame?.SetState(snapshot.State);
+        _statusPill?.TryAlignToGameWindow();
+        _statusPill?.UpdateSnapshot(snapshot, _automation.LastStatus);
+    }
+
+    /// <summary>膠囊按鈕在 HardStopped 時按「啟動」：重新武裝並直接授權本局輸入。</summary>
+    private void OnPillStartRequested()
+    {
+        if (_automation.IsEnabled) return;
+        _automation.Enable(requireDashboardPermission: false);
+        UpdateAutomationUi();
+        UpdateCoPilotVisuals();
+    }
+
     private void UpdatePlanningUi(AgePilot.Core.Planning.PlannerRuntimeStatus? status)
     {
         UpdateAutomationUi();
@@ -276,9 +364,83 @@ public partial class OverlayWindow : Window
         StatusText.Text = _isClickThrough ? "滑鼠穿透中（Ctrl+Shift+C 解除）" : "監測中";
     }
 
+    /// <summary>
+    /// Alt+1~4 資源錨點：把游標所在螢幕座標換算成「小地圖內」的正規化座標（ADR 0021）。
+    /// 游標不在小地圖內就拒絕設定，避免把猜測座標當成使用者標記。
+    /// </summary>
+    private void OnResourceAnchorHotKey(TrackedResource resource, int screenX, int screenY)
+    {
+        try
+        {
+            if (_automation.MinimapRegion is not { } minimap)
+            {
+                _logger?.Write("resource.anchor_rejected", new
+                {
+                    resource = resource.ToString(),
+                    reason = "HUD profile 缺少小地圖區域",
+                });
+                return;
+            }
+
+            var game = new AgePilot.Vision.Capture.WindowsGameWindowLocator().Find();
+            if (game is null)
+            {
+                _logger?.Write("resource.anchor_rejected", new { resource = resource.ToString(), reason = "找不到 AOE2 視窗" });
+                return;
+            }
+
+            if (!GetWindowRect(game.Handle, out var bounds))
+            {
+                _logger?.Write("resource.anchor_rejected", new
+                {
+                    resource = resource.ToString(),
+                    reason = $"無法讀取 AOE2 視窗範圍，Win32={Marshal.GetLastWin32Error()}",
+                });
+                return;
+            }
+
+            var width = bounds.Right - bounds.Left;
+            var height = bounds.Bottom - bounds.Top;
+            if (!UserAnchoredMinimapTargetProvider.TryConvertScreenPointToMinimapNormalized(
+                    screenX, screenY, bounds.Left, bounds.Top, width, height,
+                    minimap.X, minimap.Y, minimap.Width, minimap.Height,
+                    out var normalizedX, out var normalizedY))
+            {
+                _logger?.Write("resource.anchor_rejected", new
+                {
+                    resource = resource.ToString(),
+                    reason = "游標不在小地圖內",
+                    screenX,
+                    screenY,
+                });
+                return;
+            }
+
+            _resourceTargets.SetUserAnchor(resource, normalizedX, normalizedY, DateTimeOffset.UtcNow);
+            _logger?.Write("resource.anchor_set", new
+            {
+                resource = resource.ToString(),
+                x = normalizedX,
+                y = normalizedY,
+                persistenceError = _resourceTargets.LastPersistenceError,
+            });
+        }
+        catch (Exception exception)
+        {
+            _logger?.WriteException("resource.anchor_failed", exception, new { resource = resource.ToString() });
+        }
+    }
+
     private void OnClosed(object? sender, EventArgs e)
     {
         _automation.Disable("Overlay 已關閉");
+        _arbitrator.StateChanged -= OnArbitratorStateChanged;
+        if (_statusPill is not null)
+        {
+            _statusPill.StartRequested -= OnPillStartRequested;
+            _statusPill.Close();
+        }
+        _controlFrame?.Close();
         if (_windowHandle != nint.Zero)
         {
             _ = UnregisterHotKey(_windowHandle, HotKeyToggleVisibility);
@@ -291,6 +453,7 @@ public partial class OverlayWindow : Window
         _ = (_monitorTask ?? Task.CompletedTask).ContinueWith(
             _ =>
             {
+                _humanInput.Dispose();
                 _coach.Dispose();
                 _cancellation.Dispose();
             },
@@ -328,6 +491,19 @@ public partial class OverlayWindow : Window
         var game = new AgePilot.Vision.Capture.WindowsGameWindowLocator().Find();
         if (game is not null) _ = SetForegroundWindow(game.Handle);
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(nint window, out NativeRect bounds);
 
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

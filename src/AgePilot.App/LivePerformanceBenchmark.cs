@@ -14,7 +14,7 @@ public static class LivePerformanceBenchmark
         if (durationSeconds is < 10 or > 3600) throw new ArgumentOutOfRangeException(nameof(durationSeconds));
         var locator = new WindowsGameWindowLocator();
         var window = locator.Find() ?? throw new InvalidOperationException("AOE2 DE window not found.");
-        var capture = new WindowsGdiFrameCapture();
+        using var capture = new WindowsGdiFrameCapture();
         using var engine = new PaddleNumericOcrEngine();
         var analyzer = new AdaptiveHudOcrAnalyzer(engine, HudProfileLoader.Load(profilePath));
         var process = Process.GetCurrentProcess();

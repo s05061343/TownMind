@@ -236,10 +236,24 @@ public sealed class LiveCoachService(
         return (usable.Length == 0 ? 0 : usable.Average(field => field!.Confidence), fields.Length - usable.Length);
     }
 
+    /// <summary>
+    /// 供控制器在建屋掃描時擷取即時畫面（ADR 0021）。監測迴圈與動態掃描可能並行呼叫；
+    /// <see cref="WindowsGdiFrameCapture"/> 會以鎖保護重用的 GDI 物件，並為每幀配置獨立的
+    /// 像素緩衝區，因此兩條路徑不會互相踩到畫面。找不到遊戲視窗時回傳 <c>null</c>，
+    /// 呼叫端必須 fail closed。
+    /// </summary>
+    public async ValueTask<CapturedFrame?> CaptureFrameAsync(CancellationToken cancellationToken)
+    {
+        var window = _locator.Find();
+        if (window is null) return null;
+        return await _capture.CaptureAsync(window, cancellationToken);
+    }
+
     public void Dispose()
     {
         _ocr.Dispose();
         _strategy.Dispose();
+        _capture.Dispose();
     }
 
     public void DismissRecommendation(string recommendationId) =>

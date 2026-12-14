@@ -16,10 +16,7 @@ public enum ProcedureStepKind
     WorldClick,
     /// <summary>等待遊戲完成 UI 轉場，例如選取後面板重繪。</summary>
     Delay,
-    /// <summary>
-    /// 於小地圖正規化座標執行右鍵點擊（派遣採集）。T1.4 已實作送出端，
-    /// 產生此步驟的採集程序由 M3（<see cref="GameActionRegistry"/>）補上。
-    /// </summary>
+    /// <summary>於小地圖正規化座標執行右鍵點擊（派遣採集）。</summary>
     MinimapRightClick,
 }
 
@@ -30,7 +27,16 @@ public sealed record ProcedureStep(
     int Column = 0,
     int DelayMs = 0,
     double X = 0,
-    double Y = 0);
+    double Y = 0,
+    string? Label = null)
+{
+    /// <summary>
+    /// 小地圖右鍵。座標是「小地圖內」的正規化值（0..1），由輸入層再依
+    /// <c>HudProfile.MinimapRegion</c> 換算成整個視窗的座標。
+    /// </summary>
+    public static ProcedureStep MinimapRightClick(double minimapNormalizedX, double minimapNormalizedY, string label) =>
+        new(ProcedureStepKind.MinimapRightClick, Label: label, X: minimapNormalizedX, Y: minimapNormalizedY);
+}
 
 public sealed record GameActionProcedure(
     GameActionKind Kind,
@@ -46,13 +52,16 @@ public sealed record GameActionProcedure(
 /// <summary>
 /// 具名動作 → 寫死程序的對應表（ADR 0015）。
 ///
-/// 這不是第二個策略來源：註冊表沒有任何自主決策權，只在 LLM 選定 <see cref="GameActionKind"/> 後
-/// 回答「怎麼做」。任何綁定缺失、成本不足或尚未實作的動作都必須 fail closed，
-/// 絕不可送出半套序列。
+/// 這不是第二個策略來源：註冊表沒有任何自主決策權，只在 LLM 或 Runtime Maintenance 選定
+/// <see cref="GameActionKind"/> 後回答「怎麼做」。任何綁定缺失、成本不足或尚未實作的動作
+/// 都必須 fail closed，絕不可送出半套序列。
 /// </summary>
 public static class GameActionRegistry
 {
     private const int UiSettleMs = 180;
+    private static readonly TimeSpan GatherTimeout = TimeSpan.FromSeconds(4);
+    private static readonly TimeSpan AgeUpCompletionTimeout = TimeSpan.FromSeconds(180);
+
     private static readonly (double X, double Y)[] HousePlacementCandidates =
     [
         (0.58, 0.54), (0.42, 0.54), (0.58, 0.42),
@@ -67,7 +76,40 @@ public static class GameActionRegistry
         out GameActionProcedure procedure,
         out string blockedReason,
         int housePlacementIndex = 0,
-        IReadOnlyList<PendingGameTask>? pendingTasks = null)
+        IReadOnlyList<PendingGameTask>? pendingTasks = null) =>
+        TryBuildCore(kind, bindings, state, housePlacementIndex, out procedure, out blockedReason,
+            pendingTasks, resourceTargets: null, allowAutoAgeUp: false, overrideBuildPoint: null,
+            currentAge: currentAge);
+
+    /// <summary>
+    /// ADR 0021 的建構入口：Runtime Maintenance 與 LLM 決策共用同一份程序。
+    /// 預設關閉自動升級時代與資源錨點派遣，因此舊呼叫端行為不變。
+    /// </summary>
+    public static bool TryBuild(
+        GameActionKind kind,
+        GameState? state,
+        GameHotKeyBindings hotKeys,
+        out GameActionProcedure procedure,
+        out string status,
+        IReadOnlyList<PendingGameTask>? pendingTasks = null,
+        IResourceTargetProvider? resourceTargets = null,
+        bool allowAutoAgeUp = false,
+        (double X, double Y)? overrideBuildPoint = null) =>
+        TryBuildCore(kind, hotKeys, state, 0, out procedure, out status,
+            pendingTasks, resourceTargets, allowAutoAgeUp, overrideBuildPoint, state?.Age);
+
+    private static bool TryBuildCore(
+        GameActionKind kind,
+        GameHotKeyBindings bindings,
+        GameState? state,
+        int housePlacementIndex,
+        out GameActionProcedure procedure,
+        out string blockedReason,
+        IReadOnlyList<PendingGameTask>? pendingTasks,
+        IResourceTargetProvider? resourceTargets,
+        bool allowAutoAgeUp,
+        (double X, double Y)? overrideBuildPoint,
+        GameAge? currentAge)
     {
         procedure = null!;
         blockedReason = "";
@@ -88,23 +130,28 @@ public static class GameActionRegistry
                 if (remainingPopulation <= 2)
                 { blockedReason = $"人口剩餘空間只有 {remainingPopulation}，必須先建造房屋"; return false; }
                 return TryTownCenterKeyboard(kind, bindings, state, "queueVillager",
-                    [new(TrackedResource.Food, 50)], "生產村民", out procedure, out blockedReason);
+                    [new(TrackedResource.Food, 50)], "生產村民", out procedure, out blockedReason,
+                    PostconditionKind.PopulationIncrease, TimeSpan.FromSeconds(45));
 
             case GameActionKind.AdvanceAge:
-                blockedReason = "本階段只驗證村民生產與房屋閉環，升時代尚未開放";
-                return false;
+                return TryAdvanceAge(bindings, state, currentAge ?? state?.Age, allowAutoAgeUp,
+                    out procedure, out blockedReason);
 
             case GameActionKind.BuildHouse:
                 if (pendingTasks?.Any(task => task.Kind == GameActionKind.BuildHouse &&
                         task.State is PendingTaskState.Issued or PendingTaskState.Accepted) == true)
                 { blockedReason = "已有房屋建造工作進行中，不重複派工"; return false; }
-                return TryBuildHouse(bindings, state, housePlacementIndex, pendingTasks, out procedure, out blockedReason);
+                return TryBuildHouse(bindings, state, housePlacementIndex, pendingTasks, overrideBuildPoint,
+                    out procedure, out blockedReason);
 
             case GameActionKind.GatherFood:
+                return TryGather(kind, TrackedResource.Food, bindings, resourceTargets, out procedure, out blockedReason);
+
             case GameActionKind.GatherWood:
+                return TryGather(kind, TrackedResource.Wood, bindings, resourceTargets, out procedure, out blockedReason);
+
             case GameActionKind.GatherGold:
-                blockedReason = $"{kind} 需要世界座標接地，屬 ADR 0015 Phase 2，尚未實作";
-                return false;
+                return TryGather(kind, TrackedResource.Gold, bindings, resourceTargets, out procedure, out blockedReason);
 
             default:
                 blockedReason = $"未知的動作：{kind}";
@@ -112,11 +159,69 @@ public static class GameActionRegistry
         }
     }
 
+    /// <summary>
+    /// 派遣閒置村民到小地圖資源錨點。沒有錨點就 fail closed——亂點小地圖會把村民送到
+    /// 未知地形，比不動作更糟。
+    /// </summary>
+    private static bool TryGather(
+        GameActionKind kind,
+        TrackedResource resource,
+        GameHotKeyBindings bindings,
+        IResourceTargetProvider? resourceTargets,
+        out GameActionProcedure procedure,
+        out string blockedReason)
+    {
+        procedure = null!;
+        if (resourceTargets is null || !resourceTargets.TryGetTarget(resource, out var target))
+        {
+            blockedReason = $"尚未設定{Label(resource)}小地圖錨點（請按對應 Alt+1~4）";
+            return false;
+        }
+
+        if (!bindings.TryGetKeys("selectIdleVillager", out var idle, out blockedReason)) return false;
+
+        procedure = new(kind,
+            [
+                new(ProcedureStepKind.GameKey, Keys: idle),
+                new(ProcedureStepKind.Delay, DelayMs: UiSettleMs),
+                ProcedureStep.MinimapRightClick(target.MinimapNormalizedX, target.MinimapNormalizedY,
+                    $"右鍵小地圖派遣採集{Label(resource)}"),
+            ],
+            Postcondition.None,
+            GatherTimeout,
+            $"派遣採集{Label(resource)}",
+            []);
+        return true;
+    }
+
+    /// <summary>自動升級時代：預設停用，只有使用者明確開啟 <c>EnableAutoAgeUp</c> 才放行。</summary>
+    private static bool TryAdvanceAge(
+        GameHotKeyBindings bindings,
+        GameState? state,
+        GameAge? currentAge,
+        bool allowAutoAgeUp,
+        out GameActionProcedure procedure,
+        out string blockedReason)
+    {
+        procedure = null!;
+        if (!allowAutoAgeUp)
+        { blockedReason = "自動升級時代已停用（EnableAutoAgeUp=false）"; return false; }
+        if (currentAge is not { } age || age == GameAge.Imperial)
+        { blockedReason = "目前時代無需升級"; return false; }
+
+        var costs = AdvanceAgeCosts(age);
+        if (costs.Count == 0) { blockedReason = "目前時代無需升級"; return false; }
+        return TryTownCenterKeyboard(GameActionKind.AdvanceAge, bindings, state, "advanceAge",
+            costs, $"升級時代（{age}）", out procedure, out blockedReason,
+            PostconditionKind.AgeAdvanced, AgeUpCompletionTimeout);
+    }
+
     private static bool TryBuildHouse(
         GameHotKeyBindings bindings,
         GameState? state,
         int placementIndex,
         IReadOnlyList<PendingGameTask>? pendingTasks,
+        (double X, double Y)? overrideBuildPoint,
         out GameActionProcedure procedure,
         out string blockedReason)
     {
@@ -131,7 +236,12 @@ public static class GameActionRegistry
         if (remaining > 2)
         { blockedReason = $"人口空間仍有 {remaining}，暫不建造房屋"; return false; }
 
-        var candidate = HousePlacementCandidates[Math.Abs(placementIndex) % HousePlacementCandidates.Length];
+        // 動態掃描到的綠框座標優先；沒有掃描結果時才回退到固定候選點。
+        var (point, description) = overrideBuildPoint is { } dynamicPoint
+            ? (dynamicPoint, "建造房屋（動態綠框）")
+            : (HousePlacementCandidates[Math.Abs(placementIndex) % HousePlacementCandidates.Length],
+                $"建造房屋（候選 {placementIndex % HousePlacementCandidates.Length + 1}）");
+
         procedure = new(GameActionKind.BuildHouse,
             [
                 new(ProcedureStepKind.GameKey, Keys: idle),
@@ -140,10 +250,10 @@ public static class GameActionRegistry
                 new(ProcedureStepKind.Delay, DelayMs: UiSettleMs),
                 new(ProcedureStepKind.GameKey, Keys: house),
                 new(ProcedureStepKind.Delay, DelayMs: UiSettleMs),
-                new(ProcedureStepKind.WorldClick, X: candidate.X, Y: candidate.Y),
+                new(ProcedureStepKind.WorldClick, X: point.X, Y: point.Y),
             ],
             new(PostconditionKind.ResourceSpent, TrackedResource.Wood, 25), TimeSpan.FromSeconds(2),
-            $"建造房屋（候選 {placementIndex % HousePlacementCandidates.Length + 1}）",
+            description,
             [new(TrackedResource.Wood, 25)],
             ActionDispatchPolicy.ReturnAfterCommandAccepted,
             new(PostconditionKind.PopulationCapIncrease), TimeSpan.FromSeconds(90));
@@ -166,7 +276,9 @@ public static class GameActionRegistry
         IReadOnlyList<ResourceCost> costs,
         string description,
         out GameActionProcedure procedure,
-        out string blockedReason)
+        out string blockedReason,
+        PostconditionKind? completionKind = null,
+        TimeSpan? completionTimeout = null)
     {
         procedure = null!;
         if (!bindings.TryGetKeys("selectTownCenter", out var selectKeys, out blockedReason)) return false;
@@ -184,8 +296,8 @@ public static class GameActionRegistry
             description,
             costs,
             ActionDispatchPolicy.ReturnAfterCommandAccepted,
-            kind == GameActionKind.QueueVillager ? new(PostconditionKind.PopulationIncrease) : null,
-            kind == GameActionKind.QueueVillager ? TimeSpan.FromSeconds(45) : null);
+            completionKind is { } postKind ? new Postcondition(postKind) : null,
+            completionKind is null ? null : completionTimeout);
         blockedReason = "";
         return true;
     }

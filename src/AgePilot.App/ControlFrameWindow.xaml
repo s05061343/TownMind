@@ -1,0 +1,20 @@
+<Window x:Class="AgePilot.App.ControlFrameWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="AgePilot Control Frame"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        Topmost="True" ShowInTaskbar="False" ShowActivated="False"
+        ResizeMode="NoResize" IsHitTestVisible="False" Focusable="False">
+    <Grid x:Name="RootGrid" IsHitTestVisible="False">
+        <Border x:Name="FrameBorder" BorderBrush="#E87B35" BorderThickness="4"
+                CornerRadius="10" Margin="2" Opacity="0.9">
+            <Border.Effect>
+                <DropShadowEffect Color="#E87B35" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
+            </Border.Effect>
+        </Border>
+        <Canvas x:Name="PreviewCanvas" IsHitTestVisible="False">
+            <Ellipse x:Name="TargetPreview" Width="32" Height="32" Stroke="#E87B35"
+                     StrokeThickness="2" Visibility="Collapsed"/>
+        </Canvas>
+    </Grid>
+</Window>

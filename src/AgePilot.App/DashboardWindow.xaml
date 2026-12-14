@@ -87,6 +87,35 @@
             <TextBlock Text="自動操作與 Grid 鍵位" Foreground="#9FA695" Margin="0,0,0,8"/>
             <CheckBox x:Name="AutomationInputCheck" Content="允許 Ctrl+F10 從全域熱鍵啟用；Overlay 按鈕仍可直接授權本局（Ctrl+F12 緊急停止）"
                       Foreground="#EEE9DD" Margin="0,0,0,10"/>
+            <Separator Margin="0,16,0,12" Background="#42483D"/>
+            <TextBlock Text="經濟助手與人類介入" Foreground="#C6A15B" FontSize="16" FontWeight="SemiBold"/>
+            <CheckBox x:Name="RuntimeMaintenanceCheck" Content="啟用獨立經濟維護（LLM 離線時仍以規則維持經濟）"
+                      Foreground="#EEE9DD" Margin="0,8,0,0"/>
+            <CheckBox x:Name="AutoAgeUpCheck" Content="允許自動升級時代（EnableAutoAgeUp）"
+                      Foreground="#EEE9DD" Margin="0,8,0,10"/>
+            <Grid Margin="0,0,0,10">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="180"/><ColumnDefinition Width="120"/></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <TextBlock Text="鍵盤讓出恢復毫秒" Foreground="#9FA695" VerticalAlignment="Center" Margin="0,3"/>
+                <TextBox x:Name="KeyboardResumeDelayText" Grid.Column="1" Margin="0,3" Padding="6" Background="#20241D" Foreground="#EEE9DD" BorderBrush="#42483D"/>
+                <TextBlock Grid.Row="1" Text="滑鼠讓出恢復毫秒" Foreground="#9FA695" VerticalAlignment="Center" Margin="0,3"/>
+                <TextBox x:Name="MouseResumeDelayText" Grid.Row="1" Grid.Column="1" Margin="0,3" Padding="6" Background="#20241D" Foreground="#EEE9DD" BorderBrush="#42483D"/>
+                <TextBlock Grid.Row="2" Text="滑鼠介入死區像素" Foreground="#9FA695" VerticalAlignment="Center" Margin="0,3"/>
+                <TextBox x:Name="MouseInterruptDeadzoneText" Grid.Row="2" Grid.Column="1" Margin="0,3" Padding="6" Background="#20241D" Foreground="#EEE9DD" BorderBrush="#42483D"/>
+            </Grid>
+            <TextBlock Text="資源錨點（Alt+1~4 在遊戲小地圖標記；未標記時不派遣採集）"
+                       Foreground="#9FA695" TextWrapping="Wrap"/>
+            <TextBlock x:Name="ResourceAnchorsText" Text="食物：未設定 · 木材：未設定 · 黃金：未設定 · 石頭：未設定"
+                       Foreground="#C9C5BA" TextWrapping="Wrap" Margin="0,6,0,6"/>
+            <UniformGrid Columns="4" Margin="0,0,0,6">
+                <Button Content="清除食物" Click="OnClearFoodAnchor" Padding="8,4" Margin="0,0,6,0" Background="#42483D" Foreground="#EEE9DD" BorderThickness="0"/>
+                <Button Content="清除木材" Click="OnClearWoodAnchor" Padding="8,4" Margin="0,0,6,0" Background="#42483D" Foreground="#EEE9DD" BorderThickness="0"/>
+                <Button Content="清除黃金" Click="OnClearGoldAnchor" Padding="8,4" Margin="0,0,6,0" Background="#42483D" Foreground="#EEE9DD" BorderThickness="0"/>
+                <Button Content="清除石頭" Click="OnClearStoneAnchor" Padding="8,4" Background="#42483D" Foreground="#EEE9DD" BorderThickness="0"/>
+            </UniformGrid>
+            <Button Content="重新整理資源錨點" Click="OnRefreshResourceAnchors" Padding="10,4" HorizontalAlignment="Left"
+                    Background="#42483D" Foreground="#EEE9DD" BorderThickness="0"/>
+            <Separator Margin="0,16,0,12" Background="#42483D"/>
             <Grid Visibility="Collapsed">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="160"/><ColumnDefinition Width="*"/><ColumnDefinition Width="18"/><ColumnDefinition Width="160"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>

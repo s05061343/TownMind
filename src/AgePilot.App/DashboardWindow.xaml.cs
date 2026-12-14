@@ -35,6 +35,7 @@ public partial class DashboardWindow : Window
     private readonly Forms.ToolStripMenuItem _trayOverlayItem;
     private readonly Drawing.Icon? _applicationIcon;
     private readonly CancellationTokenSource _lifetimeCancellation = new();
+    private readonly UserAnchoredMinimapTargetProvider _resourceTargets;
     private bool _allowExit;
     private LlamaServerPlanner? _sharedPlanner;
     private bool _llmHealthCheckInProgress;
@@ -61,6 +62,7 @@ public partial class DashboardWindow : Window
         };
         _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(ShowDashboard);
         _settings = LoadSafely();
+        _resourceTargets = new UserAnchoredMinimapTargetProvider(_settings.ResourceAnchorsPath);
         ApplySettings();
         _sharedPlanner = new LlamaServerPlanner(_settings,
             _settings.EnableLocalDiagnostics ? LocalJsonLineLogger.CreateDefault() : null);
@@ -98,6 +100,12 @@ public partial class DashboardWindow : Window
         SessionRecordingCheck.IsChecked = _settings.EnableSessionRecording;
         LocalDiagnosticsCheck.IsChecked = _settings.EnableLocalDiagnostics;
         AutomationInputCheck.IsChecked = _settings.EnableAutomationInput;
+        RuntimeMaintenanceCheck.IsChecked = _settings.EnableRuntimeMaintenance;
+        AutoAgeUpCheck.IsChecked = _settings.EnableAutoAgeUp;
+        KeyboardResumeDelayText.Text = _settings.KeyboardResumeDelayMs.ToString();
+        MouseResumeDelayText.Text = _settings.MouseResumeDelayMs.ToString();
+        MouseInterruptDeadzoneText.Text = _settings.MouseInterruptDeadzonePx.ToString();
+        RefreshResourceAnchors();
         AutomationStartHotKeyText.Text = _settings.AutomationStartHotKey;
         AutomationStopHotKeyText.Text = _settings.AutomationStopHotKey;
         LlamaRuntimePathText.Text = _settings.LlamaRuntimePath;
@@ -150,6 +158,49 @@ public partial class DashboardWindow : Window
         }
         catch (Exception exception) { MessageText.Text = $"無法儲存設定：{exception.Message}"; }
     }
+
+    private static int ParseClamped(string text, int fallback, int minimum, int maximum) =>
+        int.TryParse(text, out var value) ? Math.Clamp(value, minimum, maximum) : fallback;
+
+    private void OnClearFoodAnchor(object sender, RoutedEventArgs e) => ClearAnchor(TrackedResource.Food);
+
+    private void OnClearWoodAnchor(object sender, RoutedEventArgs e) => ClearAnchor(TrackedResource.Wood);
+
+    private void OnClearGoldAnchor(object sender, RoutedEventArgs e) => ClearAnchor(TrackedResource.Gold);
+
+    private void OnClearStoneAnchor(object sender, RoutedEventArgs e) => ClearAnchor(TrackedResource.Stone);
+
+    private void OnRefreshResourceAnchors(object sender, RoutedEventArgs e) => RefreshResourceAnchors();
+
+    private void ClearAnchor(TrackedResource resource)
+    {
+        var cleared = _resourceTargets.ClearAnchor(resource);
+        MessageText.Text = cleared
+            ? $"已清除{ResourceDisplayName(resource)}錨點；下次經濟維護不再派遣該資源採集"
+            : $"{ResourceDisplayName(resource)}錨點原本就未設定";
+        RefreshResourceAnchors();
+    }
+
+    private void RefreshResourceAnchors()
+    {
+        var targets = _resourceTargets.GetAllTargets();
+        ResourceAnchorsText.Text = string.Join(" · ", new[]
+        {
+            TrackedResource.Food, TrackedResource.Wood, TrackedResource.Gold, TrackedResource.Stone,
+        }.Select(resource => targets.TryGetValue(resource, out var target)
+            ? $"{ResourceDisplayName(resource)}：{target.MinimapNormalizedX:P1}, {target.MinimapNormalizedY:P1}"
+            : $"{ResourceDisplayName(resource)}：未設定"));
+
+        if (_resourceTargets.LastPersistenceError is { } persistenceError) MessageText.Text = persistenceError;
+    }
+
+    private static string ResourceDisplayName(TrackedResource resource) => resource switch
+    {
+        TrackedResource.Food => "食物",
+        TrackedResource.Wood => "木材",
+        TrackedResource.Gold => "黃金",
+        _ => "石頭",
+    };
 
     private void OnBrowseLlamaRuntime(object sender, RoutedEventArgs e)
     {
@@ -211,7 +262,8 @@ public partial class DashboardWindow : Window
                 LlmResultText.Text = "找不到 AOE2 視窗，未進行畫面推論。";
                 return;
             }
-            var frame = await new WindowsGdiFrameCapture().CaptureAsync(window, timeout.Token);
+            using var capture = new WindowsGdiFrameCapture();
+            var frame = await capture.CaptureAsync(window, timeout.Token);
             var images = VisualPromptImageEncoder.Encode(frame.BgraPixels.Span, frame.Width, frame.Height,
                 new NormalizedRect(0, 0.66, 0.47, 0.34), new NormalizedRect(0.80, 0.67, 0.20, 0.33));
             var now = DateTimeOffset.UtcNow;
@@ -333,7 +385,8 @@ public partial class DashboardWindow : Window
                 _mouseCapability,
                 _settings.EnableSessionRecording ? SqliteSessionRepository.CreateDefault() : null,
                 _settings.EnableLocalDiagnostics ? LocalJsonLineLogger.CreateDefault() : null,
-                _sharedPlanner)
+                _sharedPlanner,
+                _resourceTargets)
             { Opacity = _settings.OverlayOpacity, Owner = this };
             _overlay.CoachUpdated += OnCoachUpdated;
             _overlay.Closed += async (_, _) =>
@@ -341,6 +394,7 @@ public partial class DashboardWindow : Window
                 _overlay = null;
                 OverlayButton.Content = "啟動 Overlay";
                 _trayOverlayItem.Text = "啟動 Overlay";
+                RefreshResourceAnchors();
                 await RefreshHistoryAsync();
             };
             _overlay.Show();
@@ -396,6 +450,19 @@ public partial class DashboardWindow : Window
             EnableSessionRecording = SessionRecordingCheck.IsChecked == true,
             EnableLocalDiagnostics = LocalDiagnosticsCheck.IsChecked == true,
             EnableAutomationInput = AutomationInputCheck.IsChecked == true,
+            EnableRuntimeMaintenance = RuntimeMaintenanceCheck.IsChecked == true,
+            EnableAutoAgeUp = AutoAgeUpCheck.IsChecked == true,
+            KeyboardResumeDelayMs = ParseClamped(KeyboardResumeDelayText.Text, 1500, 300, 15000),
+            MouseResumeDelayMs = ParseClamped(MouseResumeDelayText.Text, 3000, 500, 30000),
+            MouseInterruptDeadzonePx = ParseClamped(MouseInterruptDeadzoneText.Text, 15, 3, 100),
+            TargetPreviewDurationMs = _settings.TargetPreviewDurationMs,
+            EnableControlFrameOverlay = _settings.EnableControlFrameOverlay,
+            EnableStatusPillOverlay = _settings.EnableStatusPillOverlay,
+            ResourceAnchorsPath = _settings.ResourceAnchorsPath,
+            AnchorFoodHotKey = _settings.AnchorFoodHotKey,
+            AnchorWoodHotKey = _settings.AnchorWoodHotKey,
+            AnchorGoldHotKey = _settings.AnchorGoldHotKey,
+            AnchorStoneHotKey = _settings.AnchorStoneHotKey,
             GameHotKeyProfilePath = _settings.GameHotKeyProfilePath,
             EnableGameKeyboardInput = _settings.EnableGameKeyboardInput,
             TargetAge = Enum.TryParse<GameAge>((TargetAgeCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString(), out var targetAge)

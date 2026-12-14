@@ -123,7 +123,8 @@ static async Task<int> CaptureAsync(string outputPath)
         return 2;
     }
 
-    var frame = await new WindowsGdiFrameCapture()
+    using var capture = new WindowsGdiFrameCapture();
+    var frame = await capture
         .CaptureAsync(window, CancellationToken.None);
     BgraBitmapWriter.Write(outputPath, frame.Width, frame.Height, frame.BgraPixels.Span);
 
@@ -155,7 +156,8 @@ static async Task<int> ScanLiveAsync(string profilePath)
 
     var profile = HudProfileLoader.Load(ResolveInputPath(profilePath));
     Console.WriteLine($"Found AOE2 DE: PID={window.ProcessId}, Title={window.Title}");
-    var frame = await new WindowsGdiFrameCapture().CaptureAsync(window, CancellationToken.None);
+    using var capture = new WindowsGdiFrameCapture();
+    var frame = await capture.CaptureAsync(window, CancellationToken.None);
     Console.WriteLine($"Captured {frame.Width}x{frame.Height}. Initializing local OCR model...");
 
     using var engine = new PaddleNumericOcrEngine();

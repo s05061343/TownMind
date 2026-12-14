@@ -149,7 +149,8 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
     public bool TrySendKeys(IReadOnlyList<GameKeyChord> chords, out string status) =>
         TrySendKeys(chords, CancellationToken.None, out status);
 
-    private bool TrySendKeys(IReadOnlyList<GameKeyChord> chords, CancellationToken cancellationToken, out string status)
+    /// <summary>可中斷的按鍵送出，供動態建屋等需要在步驟之間檢查取消的流程使用。</summary>
+    public bool TrySendKeys(IReadOnlyList<GameKeyChord> chords, CancellationToken cancellationToken, out string status)
     {
         if (!TryRequireForegroundGame(out _, out status)) return false;
         foreach (var chord in chords)
@@ -233,6 +234,20 @@ internal sealed class WindowsInputSender : IMouseProbeBackend
 
     private static bool IsExtendedKey(ushort virtualKey) =>
         virtualKey is 0x2E or 0x26 or 0x28 or 0x25 or 0x27 or 0x24 or 0x23 or 0x21 or 0x22;
+
+    /// <summary>把游標移到相對遊戲視窗的正規化座標；移動前後皆檢查取消與前景。</summary>
+    public bool TryMoveCursorTo(double normalizedX, double normalizedY,
+        CancellationToken cancellationToken, out string status)
+    {
+        if (cancellationToken.IsCancellationRequested) { status = "程序已由使用者停止"; return false; }
+        if (!TryRequireForegroundGame(out var game, out status)) return false;
+        return TryMoveCursor(game, normalizedX, normalizedY, out status);
+    }
+
+    /// <summary>先顯示目標預覽圈再點擊指定正規化座標；預覽期間被取消就完全不送出按鍵。</summary>
+    public bool TryClickAt(double normalizedX, double normalizedY, bool rightClick,
+        CancellationToken cancellationToken, out string status) =>
+        TryClick(normalizedX, normalizedY, rightClick, cancellationToken, out status);
 
     /// <summary>先顯示 120ms 目標預覽圈再點擊；預覽期間被取消就完全不送出按鍵。</summary>
     private bool TryClick(double normalizedX, double normalizedY, bool rightClick,
